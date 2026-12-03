@@ -9,6 +9,7 @@ a --keep policy that decides which copy of each group survives.
 Usage:
     python find_duplicates.py PATH [--min-size BYTES] [--json]
     python find_duplicates.py PATH --delete --keep newest
+    python find_duplicates.py PATH --delete --keep first --trash
 
 Exit codes: 0 = no duplicates found (or delete run completed),
             1 = duplicates found (report mode only),
@@ -21,9 +22,16 @@ import argparse
 import hashlib
 import json
 import os
+import shutil
 import sys
 from collections import defaultdict
+from datetime import datetime, timezone
 from pathlib import Path
+
+try:
+    from send2trash import send2trash
+except ImportError:  # optional dependency; fallback below handles it
+    send2trash = None
 
 CHUNK_SIZE = 1024 * 1024  # 1 MiB read chunks
 
@@ -69,6 +77,11 @@ def find_duplicates(root: Path, min_size: int = 0):
     Each group is a list of Path objects with identical content, sorted by
     path for deterministic output. Groups are ordered by wasted bytes
     (size * (count - 1)) descending, largest waste first.
+
+    Returns (groups, scanned, skipped_below_min, skipped_hardlinks).
+    Hard links to an already-seen inode are skipped, not reported: two
+    names for the same inode are one file, not two copies, and removing
+    one frees no disk space.
     """
     if not root.exists():
         raise FileNotFoundError(f"path does not exist: {root}")
@@ -78,15 +91,25 @@ def find_duplicates(root: Path, min_size: int = 0):
     # Pass 1: group by size. Files whose size is unique cannot have a
     # duplicate, so they are never hashed.
     by_size: dict[int, list[Path]] = defaultdict(list)
+    seen_inodes: set[tuple[int, int]] = set()
     scanned = 0
     skipped_below_min = 0
+    skipped_hardlinks = 0
     for path in iter_files(root):
         try:
-            size = path.stat().st_size
+            st = path.stat()
         except OSError as exc:
             print(f"warning: cannot stat {path}: {exc}", file=sys.stderr)
             continue
         scanned += 1
+        # Same (device, inode) seen before = a hard link to a file already
+        # counted. It is the same data, not a second copy.
+        inode_key = (st.st_dev, st.st_ino)
+        if inode_key in seen_inodes:
+            skipped_hardlinks += 1
+            continue
+        seen_inodes.add(inode_key)
+        size = st.st_size
         if size < min_size:
             skipped_below_min += 1
             continue
@@ -105,7 +128,7 @@ def find_duplicates(root: Path, min_size: int = 0):
 
     groups = [sorted(paths) for paths in by_hash.values() if len(paths) > 1]
     groups.sort(key=lambda g: g[0].stat().st_size * (len(g) - 1), reverse=True)
-    return groups, scanned, skipped_below_min
+    return groups, scanned, skipped_below_min, skipped_hardlinks
 
 
 def choose_keeper(group: list[Path], keep: str) -> Path:
@@ -119,13 +142,83 @@ def choose_keeper(group: list[Path], keep: str) -> Path:
     raise ValueError(f"unknown --keep policy: {keep!r}")
 
 
-def delete_extras(groups: list[list[Path]], keep: str) -> tuple[int, int]:
-    """Delete every file in each group except the keeper.
+def _unique_trash_name(trash_files: Path, name: str) -> str:
+    """Find a non-colliding name inside the trash files directory."""
+    candidate = name
+    stem, suffix = os.path.splitext(name)
+    n = 1
+    while (trash_files / candidate).exists():
+        n += 1
+        candidate = f"{stem} ({n}){suffix}"
+    return candidate
 
-    Returns (deleted_count, freed_bytes). A file that cannot be deleted is
-    reported and skipped, never fatal.
+
+def move_to_trash(path: Path) -> bool:
+    """Move a file to the system trash. Returns True on success.
+
+    Uses send2trash when it is installed; otherwise falls back to the
+    freedesktop.org trash layout (~/.local/share/Trash/files + a
+    matching .trashinfo file), so the file can be restored by a file
+    manager. On any failure it warns and returns False — the caller must
+    never fall back to a permanent delete when trash was requested.
     """
-    deleted = 0
+    if send2trash is not None:
+        try:
+            send2trash(str(path))
+        except Exception as exc:  # noqa: BLE001 - any trash failure is fatal for this file
+            print(f"warning: cannot move {path} to trash: {exc}",
+                  file=sys.stderr)
+            return False
+        return True
+
+    trash_base = Path.home() / ".local" / "share" / "Trash"
+    trash_files = trash_base / "files"
+    trash_info = trash_base / "info"
+    try:
+        trash_files.mkdir(parents=True, exist_ok=True)
+        trash_info.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        print(f"warning: cannot create trash directory {trash_base}: {exc}",
+              file=sys.stderr)
+        return False
+
+    dest_name = _unique_trash_name(trash_files, path.name)
+    try:
+        shutil.move(str(path), str(trash_files / dest_name))
+    except OSError as exc:
+        print(f"warning: cannot move {path} to trash: {exc}",
+              file=sys.stderr)
+        return False
+    # freedesktop .trashinfo so file managers can offer "Restore".
+    try:
+        (trash_info / f"{dest_name}.trashinfo").write_text(
+            "[Trash Info]\n"
+            f"Path={path.resolve()}\n"
+            "DeletionDate="
+            f"{datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%S')}\n",
+            encoding="utf-8",
+        )
+    except OSError as exc:
+        # The file itself is already in the trash; a missing .trashinfo
+        # only costs the "Restore" shortcut, not the data.
+        print(f"warning: trashed {path} but could not write its "
+              f".trashinfo file: {exc}", file=sys.stderr)
+    return True
+
+
+def remove_extras(groups: list[list[Path]], keep: str,
+                  trash: bool = False) -> tuple[int, int]:
+    """Remove every file in each group except the keeper.
+
+    With trash=False files are permanently deleted with unlink().
+    With trash=True they are moved to the system trash instead; a file
+    that cannot be trashed is reported and left in place — it is never
+    silently permanently deleted.
+
+    Returns (removed_count, freed_bytes). A file that cannot be removed
+    is reported and skipped, never fatal.
+    """
+    removed = 0
     freed = 0
     for group in groups:
         keeper = choose_keeper(group, keep)
@@ -134,13 +227,22 @@ def delete_extras(groups: list[list[Path]], keep: str) -> tuple[int, int]:
                 continue
             try:
                 size = path.stat().st_size
-                path.unlink()
             except OSError as exc:
-                print(f"warning: cannot delete {path}: {exc}", file=sys.stderr)
+                print(f"warning: cannot stat {path}: {exc}", file=sys.stderr)
                 continue
-            deleted += 1
+            if trash:
+                if not move_to_trash(path):
+                    continue
+            else:
+                try:
+                    path.unlink()
+                except OSError as exc:
+                    print(f"warning: cannot delete {path}: {exc}",
+                          file=sys.stderr)
+                    continue
+            removed += 1
             freed += size
-    return deleted, freed
+    return removed, freed
 
 
 def wasted_bytes(group: list[Path]) -> int:
@@ -148,10 +250,14 @@ def wasted_bytes(group: list[Path]) -> int:
 
 
 def report_text(groups: list[list[Path]], scanned: int, root: Path,
-                skipped_below_min: int = 0) -> str:
+                skipped_below_min: int = 0,
+                skipped_hardlinks: int = 0) -> str:
     lines = [f"Scanned {scanned} file(s) under {root}"]
     if skipped_below_min:
         lines.append(f"Skipped {skipped_below_min} file(s) below --min-size.")
+    if skipped_hardlinks:
+        lines.append(f"Skipped {skipped_hardlinks} hard link(s) (same file "
+                     f"as a path already scanned).")
     if not groups:
         lines.append("No duplicate files found.")
         return "\n".join(lines) + "\n"
@@ -171,11 +277,13 @@ def report_text(groups: list[list[Path]], scanned: int, root: Path,
 
 
 def report_json(groups: list[list[Path]], scanned: int, root: Path,
-                skipped_below_min: int = 0) -> str:
+                skipped_below_min: int = 0,
+                skipped_hardlinks: int = 0) -> str:
     payload = {
         "root": str(root),
         "scanned": scanned,
         "skipped_below_min_size": skipped_below_min,
+        "skipped_hardlinks": skipped_hardlinks,
         "groups": [
             {
                 "size_bytes": group[0].stat().st_size,
@@ -211,6 +319,14 @@ def build_parser() -> argparse.ArgumentParser:
              "Requires --keep. Without this flag nothing is deleted.",
     )
     parser.add_argument(
+        "--trash", action="store_true",
+        help="with --delete, move the removed files to the system trash "
+             "instead of permanently deleting them (uses send2trash when "
+             "installed, otherwise the freedesktop trash folder). "
+             "A file that cannot be trashed is left in place, never "
+             "silently deleted. Requires --delete.",
+    )
+    parser.add_argument(
         "--keep", choices=["first", "newest", "oldest"], default="first",
         help="which copy survives a --delete run: 'first' (alphabetically "
              "first path, the default), 'newest' (latest mtime) or "
@@ -225,34 +341,46 @@ def main(argv: list[str] | None = None) -> int:
     if args.min_size < 0:
         print("error: --min-size must be >= 0", file=sys.stderr)
         return 2
+    if args.trash and not args.delete:
+        print("error: --trash requires --delete", file=sys.stderr)
+        return 2
 
     try:
-        groups, scanned, skipped = find_duplicates(args.path, args.min_size)
+        groups, scanned, skipped, skipped_links = find_duplicates(
+            args.path, args.min_size)
     except (FileNotFoundError, NotADirectoryError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
 
+    def report():
+        if args.json:
+            return report_json(groups, scanned, args.path, skipped,
+                               skipped_links)
+        return report_text(groups, scanned, args.path, skipped,
+                           skipped_links)
+
     if args.delete:
         if not groups:
-            print(report_json(groups, scanned, args.path, skipped) if args.json
-                  else report_text(groups, scanned, args.path, skipped),
-                  end="")
+            print(report(), end="")
             return 0
-        deleted, freed = delete_extras(groups, args.keep)
+        removed, freed = remove_extras(groups, args.keep, trash=args.trash)
         if args.json:
             print(json.dumps({
                 "root": str(args.path),
-                "deleted": deleted,
+                "removed": removed,
                 "freed_bytes": freed,
                 "keep": args.keep,
+                "destination": "trash" if args.trash else "permanent",
             }, indent=2))
+        elif args.trash:
+            print(f"Moved {removed} duplicate file(s) to trash, freed "
+                  f"{freed} byte(s) (kept: {args.keep}).")
         else:
-            print(f"Deleted {deleted} duplicate file(s), freed {freed} "
+            print(f"Deleted {removed} duplicate file(s), freed {freed} "
                   f"byte(s) (kept: {args.keep}).")
         return 0
 
-    print(report_json(groups, scanned, args.path, skipped) if args.json
-          else report_text(groups, scanned, args.path, skipped), end="")
+    print(report(), end="")
     return 1 if groups else 0
 
 

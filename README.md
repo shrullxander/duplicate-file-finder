@@ -9,6 +9,7 @@ are never reported as duplicates.
 
 - Python 3.10+
 - Standard library only — no dependencies to install.
+- Optional: [`send2trash`](https://pypi.org/project/Send2Trash/) (`pip install send2trash`) for the `--trash` option on systems where the built-in fallback does not fit; without it the tool uses the freedesktop trash folder (`~/.local/share/Trash`) directly.
 
 ## Usage
 
@@ -60,6 +61,24 @@ python find_duplicates.py ~/Downloads --delete --keep oldest
 There is no undo. Check the report first, back up anything important, and
 only then run `--delete`.
 
+### Move to trash instead of deleting
+
+Add `--trash` to send the removed copies to the system trash instead of
+deleting them permanently, so a mistake can be undone from the trash:
+
+```bash
+python find_duplicates.py ~/Downloads --delete --keep first --trash
+```
+
+- If [`send2trash`](https://pypi.org/project/Send2Trash/) is installed it is
+  used; otherwise the tool moves files into the freedesktop trash folder
+  (`~/.local/share/Trash/files`, with a `.trashinfo` file so file managers
+  can offer "Restore").
+- Name collisions in the trash are resolved by renaming (`photo (2).jpg`).
+- **A file that cannot be trashed is left in place and reported — it is
+  never silently permanently deleted.**
+- `--trash` requires `--delete`; without `--delete` it is a usage error.
+
 ## Exit codes
 
 | Code | Meaning |
@@ -73,8 +92,14 @@ only then run `--delete`.
 - **Content only, not meaning.** Two files with identical bytes are
   duplicates; two photos that look the same but differ by one byte are not.
   There is no fuzzy, perceptual, or image-similarity matching.
-- **No trash / no undo.** `--delete` removes files permanently with
-  `unlink()`. It does not move them to a recycle bin. Run the report first.
+- **Trash is the safe default for removal.** `--delete --trash` moves
+  removed copies to the system trash instead of deleting them permanently
+  (send2trash when installed, otherwise `~/.local/share/Trash`). Plain
+  `--delete` still removes files permanently with `unlink()` — run the
+  report first.
+- **Hard links are not duplicates.** Two names for the same inode are the
+  same file, not two copies, so they are never grouped together (and
+  removing one would free no space).
 - **Empty files count as duplicates.** All zero-byte files have the same
   (empty) content, so they are grouped together. Use `--min-size 1` to skip
   them.

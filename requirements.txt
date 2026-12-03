@@ -1,3 +1,7 @@
-# No third-party dependencies.
+# No required third-party dependencies.
 # duplicate-file-finder uses only the Python 3.10+ standard library.
-# This file is intentionally empty.
+#
+# Optional: send2trash — used by --trash when installed, for moving
+# removed duplicates to the system trash. Without it, the tool falls back
+# to the freedesktop trash folder (~/.local/share/Trash) directly.
+#   pip install send2trash
