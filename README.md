@@ -25,15 +25,48 @@ Example output:
 Scanned 1240 file(s) under /home/user/Downloads
 Found 2 duplicate group(s), 5 files, 1835008 byte(s) wasted.
 
-Group 1: 3 files, 917504 bytes each (1835008 bytes wasted)
+Group 1: 3 files, 917504 byte(s) each, 2752512 byte(s) total (1835008 byte(s) wasted)
   /home/user/Downloads/photo.jpg
   /home/user/Downloads/photo (1).jpg
   /home/user/Downloads/backup/photo.jpg
 
-Group 2: 2 files, 0 bytes each (0 bytes wasted)
+Group 2: 2 files, 0 byte(s) each, 0 byte(s) total (0 byte(s) wasted)
   /home/user/Downloads/empty1.txt
   /home/user/Downloads/empty2.txt
+
+Size report
+  Group 1: 3 x 917504 byte(s) = 2752512 byte(s) total, 1835008 byte(s) wasted
+  Group 2: 2 x 0 byte(s) = 0 byte(s) total, 0 byte(s) wasted
+Total wasted: 1835008 byte(s)
+Total in duplicate files: 2752512 byte(s)
+Wasted share: 66.7% of duplicate bytes
 ```
+
+## Size report
+
+Every group line shows, per group: the size of one copy, the group's
+total size (copies × size) and the bytes wasted — the space all copies
+beyond the first take up, i.e. `(copies - 1) × size`. The **Size report**
+section at the end repeats those numbers in a compact table and adds
+the grand totals: total wasted bytes across all groups, total bytes in
+duplicate files, and the wasted share of duplicate bytes.
+
+Show sizes in human-readable units instead of raw byte counts:
+
+```bash
+python find_duplicates.py ~/Downloads --human-readable   # or: -H
+```
+
+```
+Group 1: 3 files, 896 KiB each, 2.62 MiB total (1.75 MiB wasted)
+...
+Total wasted: 1.75 MiB
+```
+
+With `--json` every group also carries `total_bytes` (copies × size) and
+human-readable `size_human` / `total_bytes_human` /
+`wasted_bytes_human` fields, and the top level carries
+`total_duplicate_bytes` alongside `total_wasted_bytes`.
 
 Ignore small files, or get machine-readable output:
 
@@ -77,6 +110,9 @@ python find_duplicates.py ~/Downloads --delete --keep first --trash
 - Name collisions in the trash are resolved by renaming (`photo (2).jpg`).
 - **A file that cannot be trashed is left in place and reported — it is
   never silently permanently deleted.**
+- Moving files to the trash does **not** free disk space until the trash
+  is emptied. The `--delete --trash` summary reports trashed bytes
+  separately and never counts them as freed.
 - `--trash` requires `--delete`; without `--delete` it is a usage error.
 
 ## Exit codes

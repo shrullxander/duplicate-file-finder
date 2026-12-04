@@ -8,8 +8,15 @@ a --keep policy that decides which copy of each group survives.
 
 Usage:
     python find_duplicates.py PATH [--min-size BYTES] [--json]
+        [--human-readable]
     python find_duplicates.py PATH --delete --keep newest
     python find_duplicates.py PATH --delete --keep first --trash
+
+The report is a size report: for every duplicate group it shows the size
+of each copy, the group's total size (copies x size) and the bytes wasted
+(copies - 1) x size, plus a Size report summary at the end with the total
+wasted bytes across all groups. Pass --human-readable (-H) to show sizes
+as KiB / MiB / GiB instead of raw byte counts.
 
 Exit codes: 0 = no duplicates found (or delete run completed),
             1 = duplicates found (report mode only),
@@ -36,6 +43,13 @@ except ImportError:  # optional dependency; fallback below handles it
 CHUNK_SIZE = 1024 * 1024  # 1 MiB read chunks
 
 
+def _walk_error(exc: OSError) -> None:
+    """Warn about a directory os.walk could not list, instead of silently
+    skipping it."""
+    where = getattr(exc, "filename", "") or ""
+    print(f"warning: cannot list directory {where}: {exc}", file=sys.stderr)
+
+
 def iter_files(root: Path):
     """Yield regular files under root, recursively.
 
@@ -43,7 +57,8 @@ def iter_files(root: Path):
     following them can loop). Unreadable directories are skipped with a
     warning instead of aborting the whole scan.
     """
-    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+    for dirpath, dirnames, filenames in os.walk(
+            root, followlinks=False, onerror=_walk_error):
         # Skip symlinked directories so os.walk never follows them.
         dirnames[:] = [
             d for d in dirnames if not os.path.islink(os.path.join(dirpath, d))
@@ -207,7 +222,7 @@ def move_to_trash(path: Path) -> bool:
 
 
 def remove_extras(groups: list[list[Path]], keep: str,
-                  trash: bool = False) -> tuple[int, int]:
+                  trash: bool = False) -> tuple[int, int, int]:
     """Remove every file in each group except the keeper.
 
     With trash=False files are permanently deleted with unlink().
@@ -215,11 +230,18 @@ def remove_extras(groups: list[list[Path]], keep: str,
     that cannot be trashed is reported and left in place — it is never
     silently permanently deleted.
 
-    Returns (removed_count, freed_bytes). A file that cannot be removed
-    is reported and skipped, never fatal.
+    Returns (removed_count, freed_bytes, trashed_bytes). Moving a file
+    to the trash does NOT free disk space — the bytes stay used until
+    the trash is emptied — so trashed bytes are reported separately
+    and never counted as freed. (Previously they were added to the
+    freed total, so a --trash run wrongly claimed to have freed space
+    it had not.)
+
+    A file that cannot be removed is reported and skipped, never fatal.
     """
     removed = 0
     freed = 0
+    trashed = 0
     for group in groups:
         keeper = choose_keeper(group, keep)
         for path in group:
@@ -233,6 +255,7 @@ def remove_extras(groups: list[list[Path]], keep: str,
             if trash:
                 if not move_to_trash(path):
                     continue
+                trashed += size
             else:
                 try:
                     path.unlink()
@@ -240,18 +263,50 @@ def remove_extras(groups: list[list[Path]], keep: str,
                     print(f"warning: cannot delete {path}: {exc}",
                           file=sys.stderr)
                     continue
+                freed += size
             removed += 1
-            freed += size
-    return removed, freed
+    return removed, freed, trashed
+
+
+def format_bytes(n: int) -> str:
+    """Human-readable size with binary units, e.g. 1835008 -> '1.75 MiB'."""
+    units = ["B", "KiB", "MiB", "GiB", "TiB", "PiB"]
+    value = float(n)
+    for unit in units:
+        if abs(value) < 1024 or unit == units[-1]:
+            if unit == "B":
+                return f"{n} B"
+            text = f"{value:.2f}".rstrip("0").rstrip(".")
+            return f"{text} {unit}"
+        value /= 1024
+    return f"{n} B"  # unreachable
 
 
 def wasted_bytes(group: list[Path]) -> int:
+    """Bytes wasted by a group: (copies - 1) x file size."""
     return group[0].stat().st_size * (len(group) - 1)
+
+
+def total_bytes(group: list[Path]) -> int:
+    """Total bytes of all copies in a group: copies x file size."""
+    return group[0].stat().st_size * len(group)
 
 
 def report_text(groups: list[list[Path]], scanned: int, root: Path,
                 skipped_below_min: int = 0,
-                skipped_hardlinks: int = 0) -> str:
+                skipped_hardlinks: int = 0,
+                human_readable: bool = False) -> str:
+    """Human-readable report, including a per-group size report.
+
+    Each group line shows the size of one copy, the group's total size
+    (copies x size) and the bytes wasted ((copies - 1) x size). The
+    Size report section at the end repeats the per-group numbers in a
+    compact table and gives the grand totals.
+    """
+    if human_readable:
+        fmt = format_bytes
+    else:
+        fmt = lambda n: f"{n} byte(s)"  # noqa: E731 - tiny local formatter
     lines = [f"Scanned {scanned} file(s) under {root}"]
     if skipped_below_min:
         lines.append(f"Skipped {skipped_below_min} file(s) below --min-size.")
@@ -262,17 +317,31 @@ def report_text(groups: list[list[Path]], scanned: int, root: Path,
         lines.append("No duplicate files found.")
         return "\n".join(lines) + "\n"
     total_wasted = sum(wasted_bytes(g) for g in groups)
+    total_dup = sum(total_bytes(g) for g in groups)
     lines.append(
         f"Found {len(groups)} duplicate group(s), "
         f"{sum(len(g) for g in groups)} files, "
-        f"{total_wasted} byte(s) wasted."
+        f"{fmt(total_wasted)} wasted."
     )
     for i, group in enumerate(groups, 1):
         size = group[0].stat().st_size
-        lines.append(f"\nGroup {i}: {len(group)} files, {size} bytes each "
-                     f"({wasted_bytes(group)} bytes wasted)")
+        lines.append(f"\nGroup {i}: {len(group)} files, {fmt(size)} each, "
+                     f"{fmt(total_bytes(group))} total "
+                     f"({fmt(wasted_bytes(group))} wasted)")
         for path in group:
             lines.append(f"  {path}")
+    lines.append("\nSize report")
+    for i, group in enumerate(groups, 1):
+        size = group[0].stat().st_size
+        lines.append(f"  Group {i}: {len(group)} x {fmt(size)} = "
+                     f"{fmt(total_bytes(group))} total, "
+                     f"{fmt(wasted_bytes(group))} wasted")
+    lines.append(f"Total wasted: {fmt(total_wasted)}")
+    lines.append(f"Total in duplicate files: {fmt(total_dup)}")
+    if total_dup:
+        lines.append(f"Wasted share: "
+                     f"{100 * total_wasted / total_dup:.1f}% "
+                     f"of duplicate bytes")
     return "\n".join(lines) + "\n"
 
 
@@ -287,20 +356,30 @@ def report_json(groups: list[list[Path]], scanned: int, root: Path,
         "groups": [
             {
                 "size_bytes": group[0].stat().st_size,
+                "size_human": format_bytes(group[0].stat().st_size),
                 "count": len(group),
+                "total_bytes": total_bytes(group),
+                "total_bytes_human": format_bytes(total_bytes(group)),
                 "wasted_bytes": wasted_bytes(group),
+                "wasted_bytes_human": format_bytes(wasted_bytes(group)),
                 "files": [str(p) for p in group],
             }
             for group in groups
         ],
         "total_wasted_bytes": sum(wasted_bytes(g) for g in groups),
+        "total_wasted_bytes_human": format_bytes(
+            sum(wasted_bytes(g) for g in groups)),
+        "total_duplicate_bytes": sum(total_bytes(g) for g in groups),
+        "total_duplicate_bytes_human": format_bytes(
+            sum(total_bytes(g) for g in groups)),
     }
     return json.dumps(payload, indent=2) + "\n"
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Find duplicate files by content (SHA-256). "
+        description="Find duplicate files by content (SHA-256) and report "
+                    "the disk space they waste, per group and in total. "
                     "Report-only by default; use --delete to remove extras."
     )
     parser.add_argument("path", type=Path, help="directory to scan")
@@ -312,6 +391,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--json", action="store_true",
         help="print the report as JSON instead of human-readable text",
+    )
+    parser.add_argument(
+        "--human-readable", "-H", action="store_true",
+        help="show sizes in human-readable units (KiB, MiB, GiB, ...) "
+             "instead of raw byte counts in the text report",
     )
     parser.add_argument(
         "--delete", action="store_true",
@@ -357,24 +441,29 @@ def main(argv: list[str] | None = None) -> int:
             return report_json(groups, scanned, args.path, skipped,
                                skipped_links)
         return report_text(groups, scanned, args.path, skipped,
-                           skipped_links)
+                           skipped_links,
+                           human_readable=args.human_readable)
 
     if args.delete:
         if not groups:
             print(report(), end="")
             return 0
-        removed, freed = remove_extras(groups, args.keep, trash=args.trash)
+        removed, freed, trashed = remove_extras(
+            groups, args.keep, trash=args.trash)
         if args.json:
             print(json.dumps({
                 "root": str(args.path),
                 "removed": removed,
                 "freed_bytes": freed,
+                "trashed_bytes": trashed,
                 "keep": args.keep,
                 "destination": "trash" if args.trash else "permanent",
             }, indent=2))
         elif args.trash:
-            print(f"Moved {removed} duplicate file(s) to trash, freed "
-                  f"{freed} byte(s) (kept: {args.keep}).")
+            # Moving to trash frees no space until the trash is emptied.
+            print(f"Moved {removed} duplicate file(s) to trash "
+                  f"({trashed} byte(s) held in trash; disk space is freed "
+                  f"only when the trash is emptied) (kept: {args.keep}).")
         else:
             print(f"Deleted {removed} duplicate file(s), freed {freed} "
                   f"byte(s) (kept: {args.keep}).")
