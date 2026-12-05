@@ -45,8 +45,8 @@ class SizeReportTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp.name)
         build_fixture(self.root)
-        self.groups, self.scanned, self.skipped, self.links = (
-            fd.find_duplicates(self.root))
+        (self.groups, self.scanned, self.skipped, self.links,
+         self.excluded, self.nonreg) = fd.find_duplicates(self.root)
 
     def tearDown(self):
         self.tmp.cleanup()
@@ -173,7 +173,8 @@ class RegressionTests(unittest.TestCase):
     def test_hard_link_is_not_a_duplicate(self):
         (self.root / "orig.txt").write_bytes(b"X" * 64)
         os.link(self.root / "orig.txt", self.root / "link.txt")
-        groups, scanned, _, skipped_links = fd.find_duplicates(self.root)
+        groups, scanned, _, skipped_links, _, _ = fd.find_duplicates(
+            self.root)
         self.assertEqual(groups, [])
         self.assertEqual(scanned, 2)
         self.assertEqual(skipped_links, 1)
@@ -182,7 +183,7 @@ class RegressionTests(unittest.TestCase):
         (self.root / "orig.txt").write_bytes(b"X" * 64)
         os.link(self.root / "orig.txt", self.root / "link.txt")
         (self.root / "copy.txt").write_bytes(b"X" * 64)
-        groups, _, _, skipped_links = fd.find_duplicates(self.root)
+        groups, _, _, skipped_links, _, _ = fd.find_duplicates(self.root)
         self.assertEqual(len(groups), 1)
         self.assertEqual(len(groups[0]), 2)  # orig + copy, not the hard link
         self.assertEqual(skipped_links, 1)
@@ -190,16 +191,17 @@ class RegressionTests(unittest.TestCase):
     def test_same_size_different_content_not_grouped(self):
         (self.root / "a.bin").write_bytes(b"A" * 100)
         (self.root / "b.bin").write_bytes(b"B" * 100)
-        groups, _, _, _ = fd.find_duplicates(self.root)
+        groups, _, _, _, _, _ = fd.find_duplicates(self.root)
         self.assertEqual(groups, [])
 
     def test_min_size_excludes_empty_group(self):
         (self.root / "e1.txt").write_bytes(b"")
         (self.root / "e2.txt").write_bytes(b"")
-        groups, _, skipped, _ = fd.find_duplicates(self.root, min_size=1)
+        groups, _, skipped, _, _, _ = fd.find_duplicates(
+            self.root, min_size=1)
         self.assertEqual(groups, [])
         self.assertEqual(skipped, 2)
-        groups, _, _, _ = fd.find_duplicates(self.root, min_size=0)
+        groups, _, _, _, _, _ = fd.find_duplicates(self.root, min_size=0)
         self.assertEqual(len(groups), 1)
 
     def test_unreadable_directory_warns(self):
@@ -219,7 +221,7 @@ class TrashAccountingTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp.name)
         build_fixture(self.root)
-        self.groups, _, _, _ = fd.find_duplicates(self.root)
+        self.groups, _, _, _, _, _ = fd.find_duplicates(self.root)
         # Force the freedesktop fallback (send2trash is not installed in
         # this environment, but be explicit) and point HOME at a temp dir
         # so the test never touches the real trash.
@@ -291,6 +293,168 @@ class TrashAccountingTests(unittest.TestCase):
         self.assertEqual(payload["freed_bytes"], 0)
         self.assertEqual(payload["trashed_bytes"], 1200)
         self.assertEqual(payload["destination"], "trash")
+
+
+class ExcludeTests(unittest.TestCase):
+    """--exclude: matching files never reach groups, reports or deletes."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        # log group, top level and nested (same content + size -> 1 group)
+        (self.root / "a1.log").write_bytes(b"L" * 100)
+        (self.root / "a2.log").write_bytes(b"L" * 100)
+        (self.root / "sub").mkdir()
+        (self.root / "sub" / "c1.log").write_bytes(b"L" * 100)
+        (self.root / "sub" / "c2.log").write_bytes(b"L" * 100)
+        # surviving group
+        (self.root / "b1.txt").write_bytes(b"T" * 100)
+        (self.root / "b2.txt").write_bytes(b"T" * 100)
+        # directory-name group
+        (self.root / "node_modules").mkdir()
+        (self.root / "node_modules" / "d1.txt").write_bytes(b"N" * 100)
+        (self.root / "node_modules" / "d2.txt").write_bytes(b"N" * 100)
+        # relative-path group
+        (self.root / "sub" / "x.tmp").write_bytes(b"P" * 100)
+        (self.root / "sub" / "y.tmp").write_bytes(b"P" * 100)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def run_cli(self, *args):
+        return subprocess.run(
+            [sys.executable, str(SCRIPT), str(self.root), *args],
+            capture_output=True, text=True)
+
+    def _scan(self, *exclude):
+        return fd.find_duplicates(self.root, exclude=list(exclude))
+
+    def test_exclude_by_extension_at_any_depth(self):
+        groups, scanned, _, _, excluded, _ = self._scan("*.log")
+        self.assertEqual(excluded, 4)   # a1, a2, sub/c1, sub/c2
+        self.assertEqual(scanned, 6)    # b1, b2, d1, d2, x, y
+        self.assertEqual(len(groups), 3)  # b, node_modules, tmp groups
+        self.assertFalse(any(p.suffix == ".log" for g in groups for p in g))
+
+    def test_exclude_comma_separated_and_repeatable(self):
+        groups, scanned, _, _, excluded, _ = self._scan(
+            "*.log,*.tmp", "node_modules")
+        self.assertEqual(excluded, 8)
+        self.assertEqual(scanned, 2)  # only b1, b2
+        self.assertEqual(len(groups), 1)
+        self.assertEqual([p.name for p in groups[0]], ["b1.txt", "b2.txt"])
+
+    def test_exclude_directory_name_skips_whole_tree(self):
+        groups, _, _, _, excluded, _ = self._scan("node_modules")
+        self.assertEqual(excluded, 2)
+        self.assertEqual(len(groups), 3)  # log (4 files), b, tmp groups
+        self.assertFalse(any("node_modules" in p.parts
+                             for g in groups for p in g))
+
+    def test_exclude_relative_path_pattern(self):
+        groups, _, _, _, excluded, _ = self._scan("sub/*.tmp")
+        self.assertEqual(excluded, 2)
+        self.assertEqual(len(groups), 3)  # log (4 files), b, node_modules
+        self.assertFalse(any(p.suffix == ".tmp" for g in groups for p in g))
+
+    def test_excluded_files_absent_from_reports(self):
+        groups, scanned, skipped, links, excluded, nonreg = self._scan(
+            "*.log")
+        text = fd.report_text(groups, scanned, self.root, skipped, links,
+                              excluded, nonreg)
+        self.assertIn("Skipped 4 file(s) excluded by --exclude.", text)
+        self.assertNotIn("a1.log", text)
+        self.assertNotIn("c1.log", text)
+        # Only b (100) + node_modules (100) + tmp (100) wasted remain.
+        self.assertIn("Total wasted: 300 byte(s)", text)
+        payload = json.loads(fd.report_json(
+            groups, scanned, self.root, skipped, links, excluded, nonreg))
+        self.assertEqual(payload["skipped_excluded"], 4)
+        self.assertEqual(payload["total_wasted_bytes"], 300)
+        self.assertNotIn("a1.log", json.dumps(payload))
+
+    def test_cli_exclude_flag(self):
+        proc = self.run_cli("--exclude", "*.log")
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("Skipped 4 file(s) excluded by --exclude.",
+                      proc.stdout)
+        self.assertIn("Total wasted: 300 byte(s)", proc.stdout)
+        self.assertNotIn("a1.log", proc.stdout)
+
+    def test_cli_exclude_comma_separated(self):
+        proc = self.run_cli("--exclude", "*.log,*.tmp",
+                            "--exclude", "node_modules")
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("Skipped 8 file(s) excluded by --exclude.",
+                      proc.stdout)
+        self.assertIn("Total wasted: 100 byte(s)", proc.stdout)
+
+    def test_cli_exclude_keeps_excluded_files_on_delete(self):
+        proc = self.run_cli("--delete", "--keep", "first",
+                            "--exclude", "*.log")
+        self.assertEqual(proc.returncode, 0)
+        for name in ("a1.log", "a2.log", "sub/c1.log", "sub/c2.log"):
+            self.assertTrue((self.root / name).exists(),
+                            f"excluded {name} must survive --delete")
+        self.assertTrue((self.root / "b1.txt").exists())
+        self.assertFalse((self.root / "b2.txt").exists())
+
+
+class NonRegularFileTests(unittest.TestCase):
+    """Regression: a FIFO in the tree used to hang the scan forever.
+
+    A FIFO and an empty regular file share size 0, so the FIFO was a
+    hash candidate and opening it for reading blocked until a writer
+    appeared — i.e. forever. The scan runs in a subprocess with a
+    timeout so a regression fails the test instead of hanging the suite.
+    """
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _scan_in_subprocess(self):
+        code = (
+            "import sys, json\n"
+            "sys.path.insert(0, sys.argv[1])\n"
+            "import find_duplicates as fd\n"
+            "from pathlib import Path\n"
+            "r = fd.find_duplicates(Path(sys.argv[2]))\n"
+            "print(json.dumps({'groups': [[str(p) for p in g] for g in r[0]],"
+            " 'scanned': r[1], 'skipped_non_regular': r[5]}))\n"
+        )
+        proc = subprocess.run(
+            [sys.executable, "-c", code, str(SCRIPT.parent), str(self.root)],
+            capture_output=True, text=True, timeout=10)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        return json.loads(proc.stdout)
+
+    def test_fifo_does_not_hang_scan(self):
+        if not hasattr(os, "mkfifo"):
+            self.skipTest("os.mkfifo not available")
+        (self.root / "empty.txt").write_bytes(b"")
+        os.mkfifo(self.root / "myfifo")
+        result = self._scan_in_subprocess()
+        self.assertEqual(result["groups"], [])  # only one regular file
+        self.assertEqual(result["scanned"], 2)
+        self.assertEqual(result["skipped_non_regular"], 1)
+
+    def test_unix_socket_is_skipped_but_real_dupes_still_found(self):
+        import socket
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            sock.bind(str(self.root / "sock"))
+            (self.root / "a.txt").write_bytes(b"data")
+            (self.root / "b.txt").write_bytes(b"data")
+            result = self._scan_in_subprocess()
+        finally:
+            sock.close()
+        self.assertEqual(result["skipped_non_regular"], 1)
+        self.assertEqual(len(result["groups"]), 1)
+        self.assertEqual(len(result["groups"][0]), 2)
 
 
 if __name__ == "__main__":

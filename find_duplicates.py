@@ -8,7 +8,7 @@ a --keep policy that decides which copy of each group survives.
 
 Usage:
     python find_duplicates.py PATH [--min-size BYTES] [--json]
-        [--human-readable]
+        [--human-readable] [--exclude PATTERN ...]
     python find_duplicates.py PATH --delete --keep newest
     python find_duplicates.py PATH --delete --keep first --trash
 
@@ -26,10 +26,12 @@ Exit codes: 0 = no duplicates found (or delete run completed),
 from __future__ import annotations
 
 import argparse
+import fnmatch
 import hashlib
 import json
 import os
 import shutil
+import stat
 import sys
 from collections import defaultdict
 from datetime import datetime, timezone
@@ -86,22 +88,76 @@ def sha256_of(path: Path) -> str | None:
     return digest.hexdigest()
 
 
-def find_duplicates(root: Path, min_size: int = 0):
+def _normalize_exclude(exclude) -> list[str]:
+    """Flatten --exclude values into a list of glob patterns.
+
+    Accepts None, a single string, or an iterable of strings; each string
+    may itself hold several comma-separated patterns. Empty entries are
+    dropped.
+    """
+    if exclude is None:
+        return []
+    if isinstance(exclude, str):
+        exclude = [exclude]
+    patterns: list[str] = []
+    for value in exclude:
+        patterns.extend(p.strip() for p in str(value).split(","))
+    return [p for p in patterns if p]
+
+
+def _is_excluded(rel: Path, patterns: list[str]) -> bool:
+    """True if rel (path relative to the scan root) matches any pattern.
+
+    A pattern matches when it matches the relative path, the file's
+    basename, any parent directory name, or a leading directory of the
+    relative path — so `*.log` skips logs at any depth, `node_modules`
+    skips that whole directory tree, and `sub/*.tmp` skips .tmp files
+    directly under sub/. `*` crosses directory separators, so `**`
+    behaves the same way. Matching is case-sensitive.
+    """
+    posix = rel.as_posix()
+    for pattern in patterns:
+        pat = pattern.strip().rstrip("/")
+        if not pat:
+            continue
+        if fnmatch.fnmatchcase(posix, pat):
+            return True
+        if fnmatch.fnmatchcase(rel.name, pat):
+            return True
+        if any(fnmatch.fnmatchcase(part, pat) for part in rel.parts[:-1]):
+            return True
+        if posix == pat or posix.startswith(pat + "/"):
+            return True
+    return False
+
+
+def find_duplicates(root: Path, min_size: int = 0, exclude=None):
     """Return a list of duplicate groups.
 
     Each group is a list of Path objects with identical content, sorted by
     path for deterministic output. Groups are ordered by wasted bytes
     (size * (count - 1)) descending, largest waste first.
 
-    Returns (groups, scanned, skipped_below_min, skipped_hardlinks).
+    `exclude` is an optional list of glob patterns (each may also be a
+    comma-separated string): files whose path relative to the root
+    matches a pattern are skipped entirely — they are never hashed,
+    grouped, reported, or deleted.
+
+    Returns (groups, scanned, skipped_below_min, skipped_hardlinks,
+    skipped_excluded, skipped_non_regular).
     Hard links to an already-seen inode are skipped, not reported: two
     names for the same inode are one file, not two copies, and removing
-    one frees no disk space.
+    one frees no disk space. Non-regular files (FIFOs, sockets, device
+    nodes) are skipped, not reported: hashing one would mean opening it
+    for reading, and opening a FIFO blocks until a writer appears, so
+    scanning a directory with a FIFO used to hang the whole run.
     """
     if not root.exists():
         raise FileNotFoundError(f"path does not exist: {root}")
     if not root.is_dir():
         raise NotADirectoryError(f"not a directory: {root}")
+
+    exclude_patterns = _normalize_exclude(exclude)
 
     # Pass 1: group by size. Files whose size is unique cannot have a
     # duplicate, so they are never hashed.
@@ -110,13 +166,28 @@ def find_duplicates(root: Path, min_size: int = 0):
     scanned = 0
     skipped_below_min = 0
     skipped_hardlinks = 0
+    skipped_excluded = 0
+    skipped_non_regular = 0
     for path in iter_files(root):
+        if exclude_patterns:
+            try:
+                rel = path.relative_to(root)
+            except ValueError:
+                rel = path
+            if _is_excluded(rel, exclude_patterns):
+                skipped_excluded += 1
+                continue
         try:
             st = path.stat()
         except OSError as exc:
             print(f"warning: cannot stat {path}: {exc}", file=sys.stderr)
             continue
         scanned += 1
+        if not stat.S_ISREG(st.st_mode):
+            skipped_non_regular += 1
+            print(f"warning: skipping non-regular file {path}",
+                  file=sys.stderr)
+            continue
         # Same (device, inode) seen before = a hard link to a file already
         # counted. It is the same data, not a second copy.
         inode_key = (st.st_dev, st.st_ino)
@@ -143,7 +214,8 @@ def find_duplicates(root: Path, min_size: int = 0):
 
     groups = [sorted(paths) for paths in by_hash.values() if len(paths) > 1]
     groups.sort(key=lambda g: g[0].stat().st_size * (len(g) - 1), reverse=True)
-    return groups, scanned, skipped_below_min, skipped_hardlinks
+    return (groups, scanned, skipped_below_min, skipped_hardlinks,
+            skipped_excluded, skipped_non_regular)
 
 
 def choose_keeper(group: list[Path], keep: str) -> Path:
@@ -295,6 +367,8 @@ def total_bytes(group: list[Path]) -> int:
 def report_text(groups: list[list[Path]], scanned: int, root: Path,
                 skipped_below_min: int = 0,
                 skipped_hardlinks: int = 0,
+                skipped_excluded: int = 0,
+                skipped_non_regular: int = 0,
                 human_readable: bool = False) -> str:
     """Human-readable report, including a per-group size report.
 
@@ -313,6 +387,12 @@ def report_text(groups: list[list[Path]], scanned: int, root: Path,
     if skipped_hardlinks:
         lines.append(f"Skipped {skipped_hardlinks} hard link(s) (same file "
                      f"as a path already scanned).")
+    if skipped_excluded:
+        lines.append(f"Skipped {skipped_excluded} file(s) excluded by "
+                     f"--exclude.")
+    if skipped_non_regular:
+        lines.append(f"Skipped {skipped_non_regular} non-regular file(s) "
+                     f"(FIFOs, sockets, device files).")
     if not groups:
         lines.append("No duplicate files found.")
         return "\n".join(lines) + "\n"
@@ -347,12 +427,16 @@ def report_text(groups: list[list[Path]], scanned: int, root: Path,
 
 def report_json(groups: list[list[Path]], scanned: int, root: Path,
                 skipped_below_min: int = 0,
-                skipped_hardlinks: int = 0) -> str:
+                skipped_hardlinks: int = 0,
+                skipped_excluded: int = 0,
+                skipped_non_regular: int = 0) -> str:
     payload = {
         "root": str(root),
         "scanned": scanned,
         "skipped_below_min_size": skipped_below_min,
         "skipped_hardlinks": skipped_hardlinks,
+        "skipped_excluded": skipped_excluded,
+        "skipped_non_regular": skipped_non_regular,
         "groups": [
             {
                 "size_bytes": group[0].stat().st_size,
@@ -387,6 +471,16 @@ def build_parser() -> argparse.ArgumentParser:
         "--min-size", type=int, default=0, metavar="BYTES",
         help="ignore files smaller than BYTES (default: 0, i.e. include "
              "empty files)",
+    )
+    parser.add_argument(
+        "--exclude", "-e", action="append", default=None,
+        metavar="PATTERN",
+        help="skip files matching this glob pattern (relative path or "
+             "basename, e.g. '*.log', 'node_modules', 'sub/*.tmp'). "
+             "Repeatable, and each value may hold several patterns "
+             "separated by commas. Excluded files never appear in "
+             "duplicate groups, size reports, or --delete runs. "
+             "Matching is case-sensitive; '*' crosses directories.",
     )
     parser.add_argument(
         "--json", action="store_true",
@@ -430,8 +524,9 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     try:
-        groups, scanned, skipped, skipped_links = find_duplicates(
-            args.path, args.min_size)
+        (groups, scanned, skipped, skipped_links, skipped_excluded,
+         skipped_non_regular) = find_duplicates(
+            args.path, args.min_size, exclude=args.exclude)
     except (FileNotFoundError, NotADirectoryError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
@@ -439,9 +534,11 @@ def main(argv: list[str] | None = None) -> int:
     def report():
         if args.json:
             return report_json(groups, scanned, args.path, skipped,
-                               skipped_links)
+                               skipped_links, skipped_excluded,
+                               skipped_non_regular)
         return report_text(groups, scanned, args.path, skipped,
-                           skipped_links,
+                           skipped_links, skipped_excluded,
+                           skipped_non_regular,
                            human_readable=args.human_readable)
 
     if args.delete:

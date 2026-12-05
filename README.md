@@ -75,6 +75,31 @@ python find_duplicates.py ~/Downloads --min-size 1024
 python find_duplicates.py ~/Downloads --json
 ```
 
+### Excluding files with `--exclude`
+
+Skip files by glob pattern so they never appear in duplicate groups, size
+reports, or `--delete` runs. Patterns match the path relative to the
+scanned directory or the file's basename, so `*.log` skips logs at any
+depth; a bare directory name skips the whole tree under it. The flag is
+repeatable, and each value may hold several patterns separated by commas.
+Matching is case-sensitive, and `*` crosses directory separators (so `**`
+behaves the same way).
+
+```bash
+# Skip all log files, anywhere under the scanned directory
+python find_duplicates.py ~/Downloads --exclude "*.log"
+
+# Several patterns: logs, temp files, and the whole node_modules tree
+python find_duplicates.py ~/Downloads --exclude "*.log,*.tmp" --exclude node_modules
+
+# Only .tmp files directly under the sub/ directory
+python find_duplicates.py ~/Downloads --exclude "sub/*.tmp"
+```
+
+The report notes how many files were excluded (`Skipped N file(s)
+excluded by --exclude.`), and the JSON report carries the same count as
+`skipped_excluded`.
+
 ### Deleting duplicates
 
 **Report-only by default.** Deletion happens only when you pass `--delete`
@@ -142,6 +167,10 @@ python find_duplicates.py ~/Downloads --delete --keep first --trash
 - **Symlinks are skipped.** Symlinked files and directories are not followed
   or reported, so a symlink is never treated as a second copy and a symlink
   loop cannot hang the scan.
+- **Non-regular files are skipped.** FIFOs, Unix sockets, and device nodes
+  are not hashed or reported — opening a FIFO for reading blocks until a
+  writer appears, so scanning one used to hang the whole run. The report
+  counts them as skipped non-regular files.
 - **Same name, different content is not a duplicate.** Only byte-identical
   files are grouped; a file that was edited after being copied is a
   different file to this tool.
