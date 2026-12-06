@@ -8,7 +8,7 @@ a --keep policy that decides which copy of each group survives.
 
 Usage:
     python find_duplicates.py PATH [--min-size BYTES] [--json]
-        [--human-readable] [--exclude PATTERN ...]
+        [--human-readable] [--exclude PATTERN ...] [--progress]
     python find_duplicates.py PATH --delete --keep newest
     python find_duplicates.py PATH --delete --keep first --trash
 
@@ -131,7 +131,8 @@ def _is_excluded(rel: Path, patterns: list[str]) -> bool:
     return False
 
 
-def find_duplicates(root: Path, min_size: int = 0, exclude=None):
+def find_duplicates(root: Path, min_size: int = 0, exclude=None,
+                    progress: bool = False):
     """Return a list of duplicate groups.
 
     Each group is a list of Path objects with identical content, sorted by
@@ -142,6 +143,11 @@ def find_duplicates(root: Path, min_size: int = 0, exclude=None):
     comma-separated string): files whose path relative to the root
     matches a pattern are skipped entirely — they are never hashed,
     grouped, reported, or deleted.
+
+    With `progress=True`, progress lines are printed to stderr while the
+    scan runs (every 200 files scanned, every 50 files hashed), so a
+    large scan shows it is still working instead of sitting silent.
+    Progress never goes to stdout, so `--json` output stays parseable.
 
     Returns (groups, scanned, skipped_below_min, skipped_hardlinks,
     skipped_excluded, skipped_non_regular).
@@ -183,6 +189,8 @@ def find_duplicates(root: Path, min_size: int = 0, exclude=None):
             print(f"warning: cannot stat {path}: {exc}", file=sys.stderr)
             continue
         scanned += 1
+        if progress and scanned % 200 == 0:
+            print(f"progress: scanned {scanned} files...", file=sys.stderr)
         if not stat.S_ISREG(st.st_mode):
             skipped_non_regular += 1
             print(f"warning: skipping non-regular file {path}",
@@ -203,6 +211,7 @@ def find_duplicates(root: Path, min_size: int = 0, exclude=None):
 
     # Pass 2: hash only the size-collision candidates.
     by_hash: dict[tuple[int, str], list[Path]] = defaultdict(list)
+    hashed = 0
     for size, paths in by_size.items():
         if len(paths) < 2:
             continue
@@ -210,10 +219,26 @@ def find_duplicates(root: Path, min_size: int = 0, exclude=None):
             digest = sha256_of(path)
             if digest is None:
                 continue
+            hashed += 1
+            if progress and hashed % 50 == 0:
+                print(f"progress: hashed {hashed} files...",
+                      file=sys.stderr)
             by_hash[(size, digest)].append(path)
 
-    groups = [sorted(paths) for paths in by_hash.values() if len(paths) > 1]
-    groups.sort(key=lambda g: g[0].stat().st_size * (len(g) - 1), reverse=True)
+    # Groups are ordered by wasted bytes, largest first. The size is
+    # already known — it is the first half of the by_hash key — so sort
+    # by it directly instead of re-statting a group member: a file that
+    # was deleted or replaced after hashing used to crash the whole run
+    # with a traceback from the sort key (and wasted a stat call per
+    # group for no reason).
+    sized_groups = [
+        (size, sorted(paths))
+        for (size, _digest), paths in by_hash.items()
+        if len(paths) > 1
+    ]
+    sized_groups.sort(
+        key=lambda item: item[0] * (len(item[1]) - 1), reverse=True)
+    groups = [paths for _size, paths in sized_groups]
     return (groups, scanned, skipped_below_min, skipped_hardlinks,
             skipped_excluded, skipped_non_regular)
 
@@ -483,6 +508,13 @@ def build_parser() -> argparse.ArgumentParser:
              "Matching is case-sensitive; '*' crosses directories.",
     )
     parser.add_argument(
+        "--progress", action="store_true",
+        help="print progress to stderr while scanning (every 200 files "
+             "scanned, every 50 files hashed), so a large scan shows it "
+             "is still working. Never affects stdout, so --json output "
+             "stays parseable.",
+    )
+    parser.add_argument(
         "--json", action="store_true",
         help="print the report as JSON instead of human-readable text",
     )
@@ -526,7 +558,8 @@ def main(argv: list[str] | None = None) -> int:
     try:
         (groups, scanned, skipped, skipped_links, skipped_excluded,
          skipped_non_regular) = find_duplicates(
-            args.path, args.min_size, exclude=args.exclude)
+            args.path, args.min_size, exclude=args.exclude,
+            progress=args.progress)
     except (FileNotFoundError, NotADirectoryError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2

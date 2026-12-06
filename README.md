@@ -75,6 +75,25 @@ python find_duplicates.py ~/Downloads --min-size 1024
 python find_duplicates.py ~/Downloads --json
 ```
 
+### Progress on large scans
+
+A scan of thousands of files can take a while and otherwise sits silent.
+`--progress` prints periodic updates to stderr — every 200 files scanned
+and every 50 files hashed — so you can see it is still working:
+
+```bash
+python find_duplicates.py ~/Downloads --progress
+```
+
+```
+progress: scanned 200 files...
+progress: scanned 400 files...
+progress: hashed 50 files...
+```
+
+Progress never goes to stdout, so `--json` output stays parseable and the
+text report stays clean.
+
 ### Excluding files with `--exclude`
 
 Skip files by glob pattern so they never appear in duplicate groups, size

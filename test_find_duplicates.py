@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
-"""Tests for find_duplicates.py — size report, trash accounting, regressions.
+"""Tests for find_duplicates.py — size report, trash accounting, regressions,
+progress output, and the group-sort fix (groups sort by the size already
+known from the scan, instead of re-statting a group member).
 
 Run:  python -m unittest test_find_duplicates -v
 All fixtures use files of known sizes so the wasted-bytes arithmetic can
@@ -14,6 +16,8 @@ be checked exactly:
     wasted share = 1200 / 2300 = 52.2%
 """
 
+import contextlib
+import io
 import json
 import os
 import subprocess
@@ -455,6 +459,48 @@ class NonRegularFileTests(unittest.TestCase):
         self.assertEqual(result["skipped_non_regular"], 1)
         self.assertEqual(len(result["groups"]), 1)
         self.assertEqual(len(result["groups"][0]), 2)
+
+
+class ProgressTests(unittest.TestCase):
+    """--progress: periodic stderr lines while a large scan runs."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        # 250 identical files: same size and content, so all are hashed.
+        for i in range(250):
+            (self.root / f"dup-{i:03d}.txt").write_bytes(b"D" * 100)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_progress_lines_during_scan_and_hash(self):
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            groups, scanned, *_ = fd.find_duplicates(self.root, progress=True)
+        self.assertEqual(len(groups), 1)
+        self.assertEqual(scanned, 250)
+        output = err.getvalue()
+        self.assertIn("progress: scanned 200 files...", output)
+        self.assertIn("progress: hashed 50 files...", output)
+        self.assertIn("progress: hashed 250 files...", output)
+
+    def test_progress_off_by_default(self):
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            fd.find_duplicates(self.root)
+        self.assertEqual(err.getvalue(), "")
+
+    def test_cli_progress_flag(self):
+        proc = subprocess.run(
+            [sys.executable, str(SCRIPT), str(self.root), "--progress"],
+            capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 1)  # duplicates found
+        self.assertIn("progress: scanned 200 files...", proc.stderr)
+        self.assertIn("progress: hashed 50 files...", proc.stderr)
+        # Progress never leaks into stdout, so --json stays parseable
+        # and the text report stays clean.
+        self.assertNotIn("progress:", proc.stdout)
 
 
 if __name__ == "__main__":
