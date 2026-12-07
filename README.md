@@ -159,6 +159,31 @@ python find_duplicates.py ~/Downloads --delete --keep first --trash
   separately and never counts them as freed.
 - `--trash` requires `--delete`; without `--delete` it is a usage error.
 
+### Prune empty directories after deleting
+
+Deleting the last file in a folder leaves an empty directory behind.
+Add `--delete-empty-dirs` to remove those too, deepest first, so a
+parent that only becomes empty once its subdirectories are gone is
+removed as well:
+
+```bash
+python find_duplicates.py ~/Downloads --delete --keep first --delete-empty-dirs
+```
+
+```
+Deleted 2 duplicate file(s), freed 200 byte(s) (kept: first). Removed 2 empty directorie(s).
+```
+
+- The scanned directory itself is never removed, even if it ends up
+  empty, and non-empty directories are left alone. Directories that
+  were already empty before the run are removed as well.
+- A directory that cannot be removed (permission denied, or not empty
+  after all) is warned about and skipped — never fatal.
+- With `--json` the delete summary carries the count as
+  `removed_empty_dirs`.
+- `--delete-empty-dirs` requires `--delete`; without `--delete` it is a
+  usage error.
+
 ## Exit codes
 
 | Code | Meaning |

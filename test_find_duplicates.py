@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Tests for find_duplicates.py — size report, trash accounting, regressions,
-progress output, and the group-sort fix (groups sort by the size already
+progress output, --delete-empty-dirs, and the group-sort fix (groups sort by the size already
 known from the scan, instead of re-statting a group member).
 
 Run:  python -m unittest test_find_duplicates -v
@@ -501,6 +501,134 @@ class ProgressTests(unittest.TestCase):
         # Progress never leaks into stdout, so --json stays parseable
         # and the text report stays clean.
         self.assertNotIn("progress:", proc.stdout)
+
+
+class DeleteEmptyDirsTests(unittest.TestCase):
+    """--delete-empty-dirs: prune directories left empty by a --delete run."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        # 3 copies of the same 100-byte content: keeper in aaa/, the
+        # other two in zzz/ and zzz/inner/ (both dirs empty after delete).
+        (self.root / "aaa").mkdir()
+        (self.root / "aaa" / "x.txt").write_bytes(b"D" * 100)
+        (self.root / "zzz" / "inner").mkdir(parents=True)
+        (self.root / "zzz" / "y.txt").write_bytes(b"D" * 100)
+        (self.root / "zzz" / "inner" / "w.txt").write_bytes(b"D" * 100)
+        # A directory that stays non-empty, and one already empty.
+        (self.root / "keep2").mkdir()
+        (self.root / "keep2" / "unique.txt").write_bytes(b"U" * 50)
+        (self.root / "old-empty").mkdir()
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def run_cli(self, *args):
+        return subprocess.run(
+            [sys.executable, str(SCRIPT), str(self.root), *args],
+            capture_output=True, text=True)
+
+    def test_remove_empty_dirs_deepest_first(self):
+        groups, *_ = fd.find_duplicates(self.root)
+        fd.remove_extras(groups, "first")
+        self.assertFalse((self.root / "zzz" / "y.txt").exists())
+        self.assertFalse((self.root / "zzz" / "inner" / "w.txt").exists())
+        removed = fd.remove_empty_dirs(self.root)
+        # zzz/inner, zzz, and the pre-existing old-empty: 3 dirs.
+        self.assertEqual(removed, 3)
+        self.assertFalse((self.root / "zzz").exists())
+        self.assertFalse((self.root / "old-empty").exists())
+        self.assertTrue((self.root / "aaa" / "x.txt").exists())
+        self.assertTrue((self.root / "keep2" / "unique.txt").exists())
+        self.assertTrue(self.root.exists())  # root itself never removed
+
+    def test_remove_empty_dirs_keeps_nonempty_and_is_idempotent(self):
+        self.assertEqual(fd.remove_empty_dirs(self.root), 1)  # old-empty
+        self.assertEqual(fd.remove_empty_dirs(self.root), 0)
+        self.assertTrue((self.root / "zzz").exists())
+        self.assertTrue((self.root / "keep2").exists())
+
+    def test_cli_delete_with_flag_removes_dirs(self):
+        proc = self.run_cli("--delete", "--keep", "first",
+                            "--delete-empty-dirs")
+        self.assertEqual(proc.returncode, 0)
+        self.assertIn("Removed 3 empty directorie(s).", proc.stdout)
+        self.assertFalse((self.root / "zzz").exists())
+        self.assertTrue((self.root / "aaa" / "x.txt").exists())
+
+    def test_cli_delete_without_flag_keeps_dirs(self):
+        proc = self.run_cli("--delete", "--keep", "first")
+        self.assertEqual(proc.returncode, 0)
+        self.assertNotIn("empty directorie(s)", proc.stdout)
+        self.assertTrue((self.root / "zzz").exists())
+        self.assertTrue((self.root / "old-empty").exists())
+
+    def test_cli_delete_empty_dirs_requires_delete(self):
+        proc = self.run_cli("--delete-empty-dirs")
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("--delete-empty-dirs requires --delete", proc.stderr)
+
+    def test_cli_json_reports_removed_empty_dirs(self):
+        proc = self.run_cli("--delete", "--keep", "first",
+                            "--delete-empty-dirs", "--json")
+        self.assertEqual(proc.returncode, 0)
+        payload = json.loads(proc.stdout)
+        self.assertEqual(payload["removed"], 2)
+        self.assertEqual(payload["removed_empty_dirs"], 3)
+
+
+class DeletedGroupMemberTests(unittest.TestCase):
+    """Regression: a group member deleted between scan and report used
+    to crash report_text/report_json with FileNotFoundError, because
+    they statted group[0] blindly (same TOCTOU class as the group-sort
+    fix). All copies share one size, so any surviving member gives the
+    right number; only a group with no members left reports 0."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        build_fixture(self.root)
+        (self.groups, self.scanned, self.skipped, self.links,
+         self.excluded, self.nonreg) = fd.find_duplicates(self.root)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _group_b(self):
+        for g in self.groups:
+            if len(g) == 2 and g[0].name.startswith("b"):
+                return g
+        raise AssertionError("group B not found")
+
+    def test_report_survives_deleted_first_member(self):
+        group_b = self._group_b()
+        group_b[0].unlink()  # the member the old code statted
+        self.assertEqual(fd.wasted_bytes(group_b), 1000)
+        self.assertEqual(fd.total_bytes(group_b), 2000)
+        text = fd.report_text(self.groups, self.scanned, self.root,
+                              self.skipped, self.links)
+        self.assertIn("2 files, 1000 byte(s) each, 2000 byte(s) total "
+                      "(1000 byte(s) wasted)", text)
+        self.assertIn("Total wasted: 1200 byte(s)", text)
+        payload = json.loads(fd.report_json(
+            self.groups, self.scanned, self.root, self.skipped, self.links))
+        by_waste = {g["wasted_bytes"]: g for g in payload["groups"]}
+        self.assertEqual(by_waste[1000]["size_bytes"], 1000)
+        self.assertEqual(payload["total_wasted_bytes"], 1200)
+
+    def test_report_survives_all_members_deleted(self):
+        group_b = self._group_b()
+        for p in group_b:
+            p.unlink()
+        self.assertEqual(fd.wasted_bytes(group_b), 0)
+        self.assertEqual(fd.total_bytes(group_b), 0)
+        text = fd.report_text(self.groups, self.scanned, self.root,
+                              self.skipped, self.links)
+        self.assertIn("Total wasted: 200 byte(s)", text)  # only group A left
+        payload = json.loads(fd.report_json(
+            self.groups, self.scanned, self.root, self.skipped, self.links))
+        self.assertEqual(payload["total_wasted_bytes"], 200)
 
 
 if __name__ == "__main__":

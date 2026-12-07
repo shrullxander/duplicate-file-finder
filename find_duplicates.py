@@ -11,6 +11,7 @@ Usage:
         [--human-readable] [--exclude PATTERN ...] [--progress]
     python find_duplicates.py PATH --delete --keep newest
     python find_duplicates.py PATH --delete --keep first --trash
+    python find_duplicates.py PATH --delete --keep first --delete-empty-dirs
 
 The report is a size report: for every duplicate group it shows the size
 of each copy, the group's total size (copies x size) and the bytes wasted
@@ -379,14 +380,64 @@ def format_bytes(n: int) -> str:
     return f"{n} B"  # unreachable
 
 
+def _group_size(group: list[Path]) -> int:
+    """Size of one copy in a duplicate group.
+
+    All copies in a group are byte-identical, so they all have the same
+    size — stat any member that still exists. A file can disappear
+    between the scan and the report (deleted by another process, or by
+    an earlier --delete step), and statting group[0] blindly used to
+    crash the whole report with FileNotFoundError; trying each member
+    in turn fixes that. Only if every member is gone is 0 returned,
+    with a warning.
+    """
+    for path in group:
+        try:
+            return path.stat().st_size
+        except OSError:
+            continue
+    print(f"warning: all files in duplicate group {group} are gone; "
+          f"reporting size 0", file=sys.stderr)
+    return 0
+
+
+def remove_empty_dirs(root: Path) -> int:
+    """Remove empty directories under root, deepest first.
+
+    Used after a --delete run: deleting the last file in a directory
+    leaves an empty folder behind, and a tree full of them is clutter.
+    Walks bottom-up so a directory that only becomes empty once its
+    empty subdirectories are gone is removed too. The scan root itself
+    is never removed, even if it ends up empty, and a directory that
+    cannot be removed (not empty, permission denied) is warned about
+    and skipped, never fatal. Symlinked directories are never
+    descended into by os.walk and never removed.
+
+    Returns the number of directories removed.
+    """
+    removed = 0
+    for dirpath, _dirnames, _filenames in os.walk(root, topdown=False):
+        path = Path(dirpath)
+        if path == root:
+            continue
+        try:
+            if not any(path.iterdir()):
+                path.rmdir()
+                removed += 1
+        except OSError as exc:
+            print(f"warning: cannot remove empty directory {path}: {exc}",
+                  file=sys.stderr)
+    return removed
+
+
 def wasted_bytes(group: list[Path]) -> int:
     """Bytes wasted by a group: (copies - 1) x file size."""
-    return group[0].stat().st_size * (len(group) - 1)
+    return _group_size(group) * (len(group) - 1)
 
 
 def total_bytes(group: list[Path]) -> int:
     """Total bytes of all copies in a group: copies x file size."""
-    return group[0].stat().st_size * len(group)
+    return _group_size(group) * len(group)
 
 
 def report_text(groups: list[list[Path]], scanned: int, root: Path,
@@ -429,7 +480,7 @@ def report_text(groups: list[list[Path]], scanned: int, root: Path,
         f"{fmt(total_wasted)} wasted."
     )
     for i, group in enumerate(groups, 1):
-        size = group[0].stat().st_size
+        size = _group_size(group)
         lines.append(f"\nGroup {i}: {len(group)} files, {fmt(size)} each, "
                      f"{fmt(total_bytes(group))} total "
                      f"({fmt(wasted_bytes(group))} wasted)")
@@ -437,7 +488,7 @@ def report_text(groups: list[list[Path]], scanned: int, root: Path,
             lines.append(f"  {path}")
     lines.append("\nSize report")
     for i, group in enumerate(groups, 1):
-        size = group[0].stat().st_size
+        size = _group_size(group)
         lines.append(f"  Group {i}: {len(group)} x {fmt(size)} = "
                      f"{fmt(total_bytes(group))} total, "
                      f"{fmt(wasted_bytes(group))} wasted")
@@ -464,8 +515,8 @@ def report_json(groups: list[list[Path]], scanned: int, root: Path,
         "skipped_non_regular": skipped_non_regular,
         "groups": [
             {
-                "size_bytes": group[0].stat().st_size,
-                "size_human": format_bytes(group[0].stat().st_size),
+                "size_bytes": _group_size(group),
+                "size_human": format_bytes(_group_size(group)),
                 "count": len(group),
                 "total_bytes": total_bytes(group),
                 "total_bytes_human": format_bytes(total_bytes(group)),
@@ -537,6 +588,15 @@ def build_parser() -> argparse.ArgumentParser:
              "silently deleted. Requires --delete.",
     )
     parser.add_argument(
+        "--delete-empty-dirs", action="store_true",
+        help="with --delete, also remove directories left empty after "
+             "the duplicates are removed (deepest first, so a parent "
+             "that only becomes empty once its subdirectories are gone "
+             "is removed too). The scanned directory itself is never "
+             "removed. Non-empty directories are left alone. "
+             "Requires --delete.",
+    )
+    parser.add_argument(
         "--keep", choices=["first", "newest", "oldest"], default="first",
         help="which copy survives a --delete run: 'first' (alphabetically "
              "first path, the default), 'newest' (latest mtime) or "
@@ -553,6 +613,10 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     if args.trash and not args.delete:
         print("error: --trash requires --delete", file=sys.stderr)
+        return 2
+    if args.delete_empty_dirs and not args.delete:
+        print("error: --delete-empty-dirs requires --delete",
+              file=sys.stderr)
         return 2
 
     try:
@@ -580,12 +644,16 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         removed, freed, trashed = remove_extras(
             groups, args.keep, trash=args.trash)
+        removed_dirs = 0
+        if args.delete_empty_dirs:
+            removed_dirs = remove_empty_dirs(args.path)
         if args.json:
             print(json.dumps({
                 "root": str(args.path),
                 "removed": removed,
                 "freed_bytes": freed,
                 "trashed_bytes": trashed,
+                "removed_empty_dirs": removed_dirs,
                 "keep": args.keep,
                 "destination": "trash" if args.trash else "permanent",
             }, indent=2))
@@ -593,10 +661,14 @@ def main(argv: list[str] | None = None) -> int:
             # Moving to trash frees no space until the trash is emptied.
             print(f"Moved {removed} duplicate file(s) to trash "
                   f"({trashed} byte(s) held in trash; disk space is freed "
-                  f"only when the trash is emptied) (kept: {args.keep}).")
+                  f"only when the trash is emptied) (kept: {args.keep})."
+                  + (f" Removed {removed_dirs} empty directorie(s)."
+                     if removed_dirs else ""))
         else:
             print(f"Deleted {removed} duplicate file(s), freed {freed} "
-                  f"byte(s) (kept: {args.keep}).")
+                  f"byte(s) (kept: {args.keep})."
+                  + (f" Removed {removed_dirs} empty directorie(s)."
+                     if removed_dirs else ""))
         return 0
 
     print(report(), end="")
