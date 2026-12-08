@@ -68,12 +68,23 @@ human-readable `size_human` / `total_bytes_human` /
 `wasted_bytes_human` fields, and the top level carries
 `total_duplicate_bytes` alongside `total_wasted_bytes`.
 
-Ignore small files, or get machine-readable output:
+Ignore small or large files, or get machine-readable output:
 
 ```bash
-python find_duplicates.py ~/Downloads --min-size 1024
+python find_duplicates.py ~/Downloads --min-size 1KB
+python find_duplicates.py ~/Downloads --max-size 10MB
+python find_duplicates.py ~/Downloads --min-size 1KB --max-size 10MB
 python find_duplicates.py ~/Downloads --json
 ```
+
+Sizes are bytes, or a number with a `B`, `KB`, `MB`, `GB` or `TB`
+suffix (binary units, so `1KB` is 1024 bytes; decimals work too, e.g.
+`2.5MB`). `--min-size` skips files below the size, `--max-size` skips
+files above it — combine them to scan a size window, e.g. only files
+between 1 KB and 10 MB. `--max-size` must be `>= --min-size`, and an
+unparseable size is a usage error. The report counts skipped files
+(`Skipped N file(s) above --max-size.`), and the JSON report carries
+the same count as `skipped_above_max_size`.
 
 ### Progress on large scans
 
@@ -138,6 +149,12 @@ python find_duplicates.py ~/Downloads --delete --keep oldest
 There is no undo. Check the report first, back up anything important, and
 only then run `--delete`.
 
+A copy that disappears between the scan and the delete run (deleted by
+another process) no longer breaks the run: the keeper is re-chosen
+among the copies that still exist, so the last surviving copy is never
+deleted by mistake and `--keep newest` / `--keep oldest` no longer
+crash on the missing file.
+
 ### Move to trash instead of deleting
 
 Add `--trash` to send the removed copies to the system trash instead of
@@ -190,7 +207,7 @@ Deleted 2 duplicate file(s), freed 200 byte(s) (kept: first). Removed 2 empty di
 | ---- | ------- |
 | 0 | No duplicates found (or a `--delete` run completed) |
 | 1 | Duplicates found (report mode only) |
-| 2 | Usage / input error (missing path, not a directory, bad `--min-size`) |
+| 2 | Usage / input error (missing path, not a directory, bad `--min-size` / `--max-size`) |
 
 ## Honest limits
 

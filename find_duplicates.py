@@ -7,11 +7,14 @@ nothing is ever deleted unless you pass --delete explicitly, together with
 a --keep policy that decides which copy of each group survives.
 
 Usage:
-    python find_duplicates.py PATH [--min-size BYTES] [--json]
-        [--human-readable] [--exclude PATTERN ...] [--progress]
+    python find_duplicates.py PATH [--min-size SIZE] [--max-size SIZE]
+        [--json] [--human-readable] [--exclude PATTERN ...] [--progress]
     python find_duplicates.py PATH --delete --keep newest
     python find_duplicates.py PATH --delete --keep first --trash
     python find_duplicates.py PATH --delete --keep first --delete-empty-dirs
+
+SIZE accepts plain bytes (1024) or a suffix: B, KB, MB, GB, TB
+(e.g. 1KB = 1024 bytes, 2.5MB = 2621440 bytes).
 
 The report is a size report: for every duplicate group it shows the size
 of each copy, the group's total size (copies x size) and the bytes wasted
@@ -44,6 +47,46 @@ except ImportError:  # optional dependency; fallback below handles it
     send2trash = None
 
 CHUNK_SIZE = 1024 * 1024  # 1 MiB read chunks
+
+_SIZE_SUFFIXES = {
+    "B": 1,
+    "KB": 1024,
+    "MB": 1024 ** 2,
+    "GB": 1024 ** 3,
+    "TB": 1024 ** 4,
+}
+
+
+def parse_size(value) -> int:
+    """Parse a size like '1024', '1KB' or '2.5MB' into bytes.
+
+    Plain numbers are bytes; a trailing B/KB/MB/GB/TB suffix (case
+    insensitive) multiplies by the corresponding binary power, so 1KB
+    is 1024 bytes and 1.5KB is 1536. Raises
+    argparse.ArgumentTypeError for anything unparseable or negative,
+    so argparse reports it as a usage error (exit code 2) instead of
+    a traceback. Used as the `type` for --min-size and --max-size.
+    """
+    text = str(value).strip().upper()
+    if not text:
+        raise argparse.ArgumentTypeError(f"invalid size: {value!r}")
+    multiplier = 1
+    for suffix, factor in sorted(_SIZE_SUFFIXES.items(),
+                                 key=lambda kv: -len(kv[0])):
+        if text.endswith(suffix):
+            multiplier = factor
+            text = text[: -len(suffix)].strip()
+            break
+    try:
+        number = float(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(
+            f"invalid size: {value!r} (expected a number optionally "
+            f"followed by B, KB, MB, GB or TB)") from None
+    if number < 0:
+        raise argparse.ArgumentTypeError(
+            f"invalid size: {value!r} (must be >= 0)")
+    return int(number * multiplier)
 
 
 def _walk_error(exc: OSError) -> None:
@@ -132,8 +175,8 @@ def _is_excluded(rel: Path, patterns: list[str]) -> bool:
     return False
 
 
-def find_duplicates(root: Path, min_size: int = 0, exclude=None,
-                    progress: bool = False):
+def find_duplicates(root: Path, min_size: int = 0, max_size: int | None = None,
+                    exclude=None, progress: bool = False):
     """Return a list of duplicate groups.
 
     Each group is a list of Path objects with identical content, sorted by
@@ -151,7 +194,9 @@ def find_duplicates(root: Path, min_size: int = 0, exclude=None,
     Progress never goes to stdout, so `--json` output stays parseable.
 
     Returns (groups, scanned, skipped_below_min, skipped_hardlinks,
-    skipped_excluded, skipped_non_regular).
+    skipped_excluded, skipped_non_regular, skipped_above_max).
+    Files larger than `max_size` (when given) are skipped the same way
+    files smaller than `min_size` are, and counted separately.
     Hard links to an already-seen inode are skipped, not reported: two
     names for the same inode are one file, not two copies, and removing
     one frees no disk space. Non-regular files (FIFOs, sockets, device
@@ -175,6 +220,7 @@ def find_duplicates(root: Path, min_size: int = 0, exclude=None,
     skipped_hardlinks = 0
     skipped_excluded = 0
     skipped_non_regular = 0
+    skipped_above_max = 0
     for path in iter_files(root):
         if exclude_patterns:
             try:
@@ -207,6 +253,9 @@ def find_duplicates(root: Path, min_size: int = 0, exclude=None,
         size = st.st_size
         if size < min_size:
             skipped_below_min += 1
+            continue
+        if max_size is not None and size > max_size:
+            skipped_above_max += 1
             continue
         by_size[size].append(path)
 
@@ -241,17 +290,41 @@ def find_duplicates(root: Path, min_size: int = 0, exclude=None,
         key=lambda item: item[0] * (len(item[1]) - 1), reverse=True)
     groups = [paths for _size, paths in sized_groups]
     return (groups, scanned, skipped_below_min, skipped_hardlinks,
-            skipped_excluded, skipped_non_regular)
+            skipped_excluded, skipped_non_regular, skipped_above_max)
 
 
 def choose_keeper(group: list[Path], keep: str) -> Path:
-    """Pick the one file in a group that survives a --delete run."""
+    """Pick the one file in a group that survives a --delete run.
+
+    Members that disappeared between the scan and the delete run
+    (deleted by another process, or by an earlier --delete step) are
+    ignored instead of crashing the run: for 'newest'/'oldest' the
+    old code statted every member blindly, so one deleted copy made
+    the whole run die with a FileNotFoundError traceback; and for
+    'first' the old code returned group[0] even when it was gone, so
+    no surviving file matched the keeper and remove_extras deleted
+    every remaining copy of the group. Only when no member survives
+    at all is group[0] returned, and then remove_extras finds nothing
+    left to delete.
+    """
     if keep == "first":
-        return group[0]  # groups are sorted by path
+        # Groups are sorted by path; the first surviving member wins.
+        for path in group:
+            if path.exists():
+                return path
+        return group[0]
+    statted: list[tuple[Path, float]] = []
+    for path in group:
+        try:
+            statted.append((path, path.stat().st_mtime))
+        except OSError:
+            continue  # member deleted mid-run; ignore it
+    if not statted:
+        return group[0]
     if keep == "newest":
-        return max(group, key=lambda p: p.stat().st_mtime)
+        return max(statted, key=lambda item: item[1])[0]
     if keep == "oldest":
-        return min(group, key=lambda p: p.stat().st_mtime)
+        return min(statted, key=lambda item: item[1])[0]
     raise ValueError(f"unknown --keep policy: {keep!r}")
 
 
@@ -445,6 +518,7 @@ def report_text(groups: list[list[Path]], scanned: int, root: Path,
                 skipped_hardlinks: int = 0,
                 skipped_excluded: int = 0,
                 skipped_non_regular: int = 0,
+                skipped_above_max: int = 0,
                 human_readable: bool = False) -> str:
     """Human-readable report, including a per-group size report.
 
@@ -460,6 +534,8 @@ def report_text(groups: list[list[Path]], scanned: int, root: Path,
     lines = [f"Scanned {scanned} file(s) under {root}"]
     if skipped_below_min:
         lines.append(f"Skipped {skipped_below_min} file(s) below --min-size.")
+    if skipped_above_max:
+        lines.append(f"Skipped {skipped_above_max} file(s) above --max-size.")
     if skipped_hardlinks:
         lines.append(f"Skipped {skipped_hardlinks} hard link(s) (same file "
                      f"as a path already scanned).")
@@ -505,11 +581,13 @@ def report_json(groups: list[list[Path]], scanned: int, root: Path,
                 skipped_below_min: int = 0,
                 skipped_hardlinks: int = 0,
                 skipped_excluded: int = 0,
-                skipped_non_regular: int = 0) -> str:
+                skipped_non_regular: int = 0,
+                skipped_above_max: int = 0) -> str:
     payload = {
         "root": str(root),
         "scanned": scanned,
         "skipped_below_min_size": skipped_below_min,
+        "skipped_above_max_size": skipped_above_max,
         "skipped_hardlinks": skipped_hardlinks,
         "skipped_excluded": skipped_excluded,
         "skipped_non_regular": skipped_non_regular,
@@ -544,9 +622,18 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("path", type=Path, help="directory to scan")
     parser.add_argument(
-        "--min-size", type=int, default=0, metavar="BYTES",
-        help="ignore files smaller than BYTES (default: 0, i.e. include "
-             "empty files)",
+        "--min-size", type=parse_size, default=0, metavar="SIZE",
+        help="ignore files smaller than SIZE (default: 0, i.e. include "
+             "empty files). SIZE is bytes, or a number with a B, KB, MB, "
+             "GB or TB suffix, e.g. 1024, 1KB, 2.5MB.",
+    )
+    parser.add_argument(
+        "--max-size", type=parse_size, default=None, metavar="SIZE",
+        help="ignore files larger than SIZE. Same format as --min-size: "
+             "bytes, or a number with a B, KB, MB, GB or TB suffix, "
+             "e.g. 10MB. Useful to skip huge files (VM images, videos) "
+             "and only dedupe the small stuff. Combine with --min-size "
+             "to scan a size window; --max-size must be >= --min-size.",
     )
     parser.add_argument(
         "--exclude", "-e", action="append", default=None,
@@ -611,6 +698,14 @@ def main(argv: list[str] | None = None) -> int:
     if args.min_size < 0:
         print("error: --min-size must be >= 0", file=sys.stderr)
         return 2
+    if args.max_size is not None and args.max_size < 0:
+        print("error: --max-size must be >= 0", file=sys.stderr)
+        return 2
+    if (args.max_size is not None
+            and args.max_size < args.min_size):
+        print("error: --max-size must be >= --min-size "
+              f"({args.min_size} byte(s))", file=sys.stderr)
+        return 2
     if args.trash and not args.delete:
         print("error: --trash requires --delete", file=sys.stderr)
         return 2
@@ -621,9 +716,9 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         (groups, scanned, skipped, skipped_links, skipped_excluded,
-         skipped_non_regular) = find_duplicates(
-            args.path, args.min_size, exclude=args.exclude,
-            progress=args.progress)
+         skipped_non_regular, skipped_above_max) = find_duplicates(
+            args.path, args.min_size, max_size=args.max_size,
+            exclude=args.exclude, progress=args.progress)
     except (FileNotFoundError, NotADirectoryError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
@@ -632,10 +727,10 @@ def main(argv: list[str] | None = None) -> int:
         if args.json:
             return report_json(groups, scanned, args.path, skipped,
                                skipped_links, skipped_excluded,
-                               skipped_non_regular)
+                               skipped_non_regular, skipped_above_max)
         return report_text(groups, scanned, args.path, skipped,
                            skipped_links, skipped_excluded,
-                           skipped_non_regular,
+                           skipped_non_regular, skipped_above_max,
                            human_readable=args.human_readable)
 
     if args.delete:

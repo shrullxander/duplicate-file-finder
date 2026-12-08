@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Tests for find_duplicates.py — size report, trash accounting, regressions,
-progress output, --delete-empty-dirs, and the group-sort fix (groups sort by the size already
+progress output, --delete-empty-dirs, --max-size / size suffixes, the
+deleted-keeper fix, and the group-sort fix (groups sort by the size already
 known from the scan, instead of re-statting a group member).
 
 Run:  python -m unittest test_find_duplicates -v
@@ -50,7 +51,8 @@ class SizeReportTests(unittest.TestCase):
         self.root = Path(self.tmp.name)
         build_fixture(self.root)
         (self.groups, self.scanned, self.skipped, self.links,
-         self.excluded, self.nonreg) = fd.find_duplicates(self.root)
+         self.excluded, self.nonreg,
+         self.skipped_max) = fd.find_duplicates(self.root)
 
     def tearDown(self):
         self.tmp.cleanup()
@@ -177,7 +179,7 @@ class RegressionTests(unittest.TestCase):
     def test_hard_link_is_not_a_duplicate(self):
         (self.root / "orig.txt").write_bytes(b"X" * 64)
         os.link(self.root / "orig.txt", self.root / "link.txt")
-        groups, scanned, _, skipped_links, _, _ = fd.find_duplicates(
+        groups, scanned, _, skipped_links, _, _, _ = fd.find_duplicates(
             self.root)
         self.assertEqual(groups, [])
         self.assertEqual(scanned, 2)
@@ -187,7 +189,7 @@ class RegressionTests(unittest.TestCase):
         (self.root / "orig.txt").write_bytes(b"X" * 64)
         os.link(self.root / "orig.txt", self.root / "link.txt")
         (self.root / "copy.txt").write_bytes(b"X" * 64)
-        groups, _, _, skipped_links, _, _ = fd.find_duplicates(self.root)
+        groups, _, _, skipped_links, _, _, _ = fd.find_duplicates(self.root)
         self.assertEqual(len(groups), 1)
         self.assertEqual(len(groups[0]), 2)  # orig + copy, not the hard link
         self.assertEqual(skipped_links, 1)
@@ -195,17 +197,17 @@ class RegressionTests(unittest.TestCase):
     def test_same_size_different_content_not_grouped(self):
         (self.root / "a.bin").write_bytes(b"A" * 100)
         (self.root / "b.bin").write_bytes(b"B" * 100)
-        groups, _, _, _, _, _ = fd.find_duplicates(self.root)
+        groups, _, _, _, _, _, _ = fd.find_duplicates(self.root)
         self.assertEqual(groups, [])
 
     def test_min_size_excludes_empty_group(self):
         (self.root / "e1.txt").write_bytes(b"")
         (self.root / "e2.txt").write_bytes(b"")
-        groups, _, skipped, _, _, _ = fd.find_duplicates(
+        groups, _, skipped, _, _, _, _ = fd.find_duplicates(
             self.root, min_size=1)
         self.assertEqual(groups, [])
         self.assertEqual(skipped, 2)
-        groups, _, _, _, _, _ = fd.find_duplicates(self.root, min_size=0)
+        groups, _, _, _, _, _, _ = fd.find_duplicates(self.root, min_size=0)
         self.assertEqual(len(groups), 1)
 
     def test_unreadable_directory_warns(self):
@@ -225,7 +227,7 @@ class TrashAccountingTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp.name)
         build_fixture(self.root)
-        self.groups, _, _, _, _, _ = fd.find_duplicates(self.root)
+        self.groups, _, _, _, _, _, _ = fd.find_duplicates(self.root)
         # Force the freedesktop fallback (send2trash is not installed in
         # this environment, but be explicit) and point HOME at a temp dir
         # so the test never touches the real trash.
@@ -334,14 +336,14 @@ class ExcludeTests(unittest.TestCase):
         return fd.find_duplicates(self.root, exclude=list(exclude))
 
     def test_exclude_by_extension_at_any_depth(self):
-        groups, scanned, _, _, excluded, _ = self._scan("*.log")
+        groups, scanned, _, _, excluded, _, _ = self._scan("*.log")
         self.assertEqual(excluded, 4)   # a1, a2, sub/c1, sub/c2
         self.assertEqual(scanned, 6)    # b1, b2, d1, d2, x, y
         self.assertEqual(len(groups), 3)  # b, node_modules, tmp groups
         self.assertFalse(any(p.suffix == ".log" for g in groups for p in g))
 
     def test_exclude_comma_separated_and_repeatable(self):
-        groups, scanned, _, _, excluded, _ = self._scan(
+        groups, scanned, _, _, excluded, _, _ = self._scan(
             "*.log,*.tmp", "node_modules")
         self.assertEqual(excluded, 8)
         self.assertEqual(scanned, 2)  # only b1, b2
@@ -349,20 +351,20 @@ class ExcludeTests(unittest.TestCase):
         self.assertEqual([p.name for p in groups[0]], ["b1.txt", "b2.txt"])
 
     def test_exclude_directory_name_skips_whole_tree(self):
-        groups, _, _, _, excluded, _ = self._scan("node_modules")
+        groups, _, _, _, excluded, _, _ = self._scan("node_modules")
         self.assertEqual(excluded, 2)
         self.assertEqual(len(groups), 3)  # log (4 files), b, tmp groups
         self.assertFalse(any("node_modules" in p.parts
                              for g in groups for p in g))
 
     def test_exclude_relative_path_pattern(self):
-        groups, _, _, _, excluded, _ = self._scan("sub/*.tmp")
+        groups, _, _, _, excluded, _, _ = self._scan("sub/*.tmp")
         self.assertEqual(excluded, 2)
         self.assertEqual(len(groups), 3)  # log (4 files), b, node_modules
         self.assertFalse(any(p.suffix == ".tmp" for g in groups for p in g))
 
     def test_excluded_files_absent_from_reports(self):
-        groups, scanned, skipped, links, excluded, nonreg = self._scan(
+        groups, scanned, skipped, links, excluded, nonreg, skipped_max = self._scan(
             "*.log")
         text = fd.report_text(groups, scanned, self.root, skipped, links,
                               excluded, nonreg)
@@ -590,7 +592,8 @@ class DeletedGroupMemberTests(unittest.TestCase):
         self.root = Path(self.tmp.name)
         build_fixture(self.root)
         (self.groups, self.scanned, self.skipped, self.links,
-         self.excluded, self.nonreg) = fd.find_duplicates(self.root)
+         self.excluded, self.nonreg,
+         self.skipped_max) = fd.find_duplicates(self.root)
 
     def tearDown(self):
         self.tmp.cleanup()
@@ -629,6 +632,186 @@ class DeletedGroupMemberTests(unittest.TestCase):
         payload = json.loads(fd.report_json(
             self.groups, self.scanned, self.root, self.skipped, self.links))
         self.assertEqual(payload["total_wasted_bytes"], 200)
+
+
+class ParseSizeTests(unittest.TestCase):
+    """parse_size: plain bytes and B/KB/MB/GB/TB suffixes, shared by
+    --min-size and --max-size."""
+
+    def test_plain_bytes(self):
+        self.assertEqual(fd.parse_size("1024"), 1024)
+        self.assertEqual(fd.parse_size("0"), 0)
+        self.assertEqual(fd.parse_size(512), 512)
+
+    def test_suffixes(self):
+        self.assertEqual(fd.parse_size("1B"), 1)
+        self.assertEqual(fd.parse_size("1KB"), 1024)
+        self.assertEqual(fd.parse_size("1kb"), 1024)  # case-insensitive
+        self.assertEqual(fd.parse_size("1MB"), 1024 ** 2)
+        self.assertEqual(fd.parse_size("1GB"), 1024 ** 3)
+        self.assertEqual(fd.parse_size("1TB"), 1024 ** 4)
+        self.assertEqual(fd.parse_size(" 1KB "), 1024)  # surrounding space
+
+    def test_fractional_suffix(self):
+        self.assertEqual(fd.parse_size("1.5KB"), 1536)
+        self.assertEqual(fd.parse_size("2.5MB"), 2621440)
+
+    def test_invalid_sizes_raise(self):
+        import argparse
+        for bad in ("", "KB", "10XB", "-5", "-1KB", "1.5.2KB", "abc",
+                    "1K"):
+            with self.subTest(bad=bad):
+                with self.assertRaises(argparse.ArgumentTypeError):
+                    fd.parse_size(bad)
+
+
+class MaxSizeTests(unittest.TestCase):
+    """--max-size: skip files above the given size (same suffix format
+    as --min-size); combine both flags to scan a size window."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        build_fixture(self.root)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def run_cli(self, *args):
+        return subprocess.run(
+            [sys.executable, str(SCRIPT), str(self.root), *args],
+            capture_output=True, text=True)
+
+    def test_max_size_excludes_large_group(self):
+        # Group B (1000 bytes) is above 500; groups A (100) and E (0)
+        # survive, and the two B files are counted separately.
+        groups, scanned, _, _, _, _, skipped_max = fd.find_duplicates(
+            self.root, max_size=500)
+        self.assertEqual(scanned, 8)
+        self.assertEqual(skipped_max, 2)
+        self.assertEqual(len(groups), 2)
+        self.assertEqual([fd.wasted_bytes(g) for g in groups], [200, 0])
+
+    def test_max_size_zero_keeps_only_empty_files(self):
+        groups, _, _, _, _, _, skipped_max = fd.find_duplicates(
+            self.root, max_size=0)
+        self.assertEqual(len(groups), 1)  # only the empty group E
+        self.assertEqual(fd.wasted_bytes(groups[0]), 0)
+        self.assertEqual(skipped_max, 6)
+
+    def test_min_and_max_form_a_size_window(self):
+        # min 50 drops the empty group, max 500 drops group B;
+        # only group A (100 bytes) remains.
+        groups, _, skipped_min, _, _, _, skipped_max = fd.find_duplicates(
+            self.root, min_size=50, max_size=500)
+        self.assertEqual(len(groups), 1)
+        self.assertEqual(fd.wasted_bytes(groups[0]), 200)
+        self.assertEqual(skipped_min, 2)   # e1, e2
+        self.assertEqual(skipped_max, 2)   # b1, b2
+
+    def test_max_size_accepts_suffix_string(self):
+        groups, _, _, _, _, _, skipped_max = fd.find_duplicates(
+            self.root, max_size=fd.parse_size("1KB"))
+        self.assertEqual(len(groups), 3)  # 1000-byte group B fits in 1KB
+        self.assertEqual(skipped_max, 0)
+
+    def test_skipped_above_max_in_reports(self):
+        groups, scanned, skipped, links, excluded, nonreg, skipped_max = (
+            fd.find_duplicates(self.root, max_size=500))
+        text = fd.report_text(groups, scanned, self.root, skipped, links,
+                              excluded, nonreg, skipped_max)
+        self.assertIn("Skipped 2 file(s) above --max-size.", text)
+        self.assertIn("Total wasted: 200 byte(s)", text)
+        payload = json.loads(fd.report_json(
+            groups, scanned, self.root, skipped, links, excluded, nonreg,
+            skipped_max))
+        self.assertEqual(payload["skipped_above_max_size"], 2)
+        self.assertEqual(payload["total_wasted_bytes"], 200)
+
+    def test_cli_max_size_flag(self):
+        proc = self.run_cli("--max-size", "500")
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("Skipped 2 file(s) above --max-size.", proc.stdout)
+        self.assertIn("Total wasted: 200 byte(s)", proc.stdout)
+        self.assertNotIn("b1.bin", proc.stdout)
+
+    def test_cli_max_size_suffix_and_min_size_suffix(self):
+        proc = self.run_cli("--max-size", "1KB")
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("Total wasted: 1200 byte(s)", proc.stdout)
+        # 500B keeps only group B (1000-byte files); group A (100 bytes)
+        # and the empty group are below the minimum.
+        proc = self.run_cli("--min-size", "500B")
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("Total wasted: 1000 byte(s)", proc.stdout)
+        self.assertNotIn("a1.txt", proc.stdout)
+
+    def test_cli_max_below_min_is_usage_error(self):
+        proc = self.run_cli("--min-size", "200", "--max-size", "100")
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("--max-size must be >= --min-size", proc.stderr)
+
+    def test_cli_bad_max_size_is_usage_error(self):
+        proc = self.run_cli("--max-size", "10XB")
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("invalid size", proc.stderr)
+
+
+class DeletedKeeperTests(unittest.TestCase):
+    """Regression: a group member deleted between the scan and a
+    --delete run used to break remove_extras. With --keep newest /
+    oldest the old choose_keeper statted every member blindly, so one
+    deleted copy crashed the whole run with a FileNotFoundError
+    traceback; with --keep first it returned the deleted group[0] as
+    keeper, so no surviving file matched it and every remaining copy
+    was deleted."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        (self.root / "a.txt").write_bytes(b"D" * 100)
+        (self.root / "b.txt").write_bytes(b"D" * 100)
+        # Distinct mtimes so newest/oldest are unambiguous.
+        os.utime(self.root / "a.txt", (1_000_000_000, 1_000_000_000))
+        os.utime(self.root / "b.txt", (1_000_000_100, 1_000_000_100))
+        (self.groups, *_rest) = fd.find_duplicates(self.root)
+        self.assertEqual(len(self.groups), 1)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_newest_keeper_deleted_survivor_is_kept(self):
+        (self.root / "b.txt").unlink()  # the newest copy is gone
+        self.assertEqual(fd.choose_keeper(self.groups[0], "newest"),
+                         self.root / "a.txt")
+        removed, freed, trashed = fd.remove_extras(
+            self.groups, "newest")
+        self.assertEqual((removed, freed, trashed), (0, 0, 0))
+        self.assertTrue((self.root / "a.txt").exists())
+
+    def test_oldest_keeper_deleted_survivor_is_kept(self):
+        (self.root / "a.txt").unlink()  # the oldest copy is gone
+        self.assertEqual(fd.choose_keeper(self.groups[0], "oldest"),
+                         self.root / "b.txt")
+        removed, freed, trashed = fd.remove_extras(
+            self.groups, "oldest")
+        self.assertEqual((removed, freed, trashed), (0, 0, 0))
+        self.assertTrue((self.root / "b.txt").exists())
+
+    def test_first_keeper_deleted_survivor_is_not_deleted(self):
+        (self.root / "a.txt").unlink()  # group[0], the 'first' keeper
+        self.assertEqual(fd.choose_keeper(self.groups[0], "first"),
+                         self.root / "b.txt")
+        removed, freed, trashed = fd.remove_extras(self.groups, "first")
+        self.assertEqual((removed, freed, trashed), (0, 0, 0))
+        self.assertTrue((self.root / "b.txt").exists())
+
+    def test_all_members_deleted_is_a_noop_not_a_crash(self):
+        (self.root / "a.txt").unlink()
+        (self.root / "b.txt").unlink()
+        for keep in ("first", "newest", "oldest"):
+            removed, freed, trashed = fd.remove_extras(self.groups, keep)
+            self.assertEqual((removed, freed, trashed), (0, 0, 0))
 
 
 if __name__ == "__main__":
