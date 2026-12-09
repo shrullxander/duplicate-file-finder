@@ -149,6 +149,18 @@ python find_duplicates.py ~/Downloads --delete --keep oldest
 There is no undo. Check the report first, back up anything important, and
 only then run `--delete`.
 
+Preview a delete before doing it with `--dry-run`: it prints exactly
+what `--delete` would remove — which files, how many bytes would be
+freed (or held in the trash with `--trash`), and, with
+`--delete-empty-dirs`, which directories would be removed — without
+deleting, trashing, or removing anything. `--json` prints the same
+preview as a JSON object with `"dry_run": true`.
+
+```bash
+python find_duplicates.py ~/Downloads --delete --keep first --dry-run
+python find_duplicates.py ~/Downloads --delete --keep first --dry-run --json
+```
+
 A copy that disappears between the scan and the delete run (deleted by
 another process) no longer breaks the run: the keeper is re-chosen
 among the copies that still exist, so the last surviving copy is never

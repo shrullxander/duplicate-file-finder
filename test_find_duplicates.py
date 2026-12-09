@@ -2,7 +2,10 @@
 """Tests for find_duplicates.py — size report, trash accounting, regressions,
 progress output, --delete-empty-dirs, --max-size / size suffixes, the
 deleted-keeper fix, and the group-sort fix (groups sort by the size already
-known from the scan, instead of re-statting a group member).
+known from the scan, instead of re-statting a group member), --dry-run
+(preview a --delete run without deleting anything), and the parse_size
+fix (non-finite sizes like inf/nan are a clean usage error, not an
+uncaught OverflowError traceback).
 
 Run:  python -m unittest test_find_duplicates -v
 All fixtures use files of known sizes so the wasted-bytes arithmetic can
@@ -812,6 +815,120 @@ class DeletedKeeperTests(unittest.TestCase):
         for keep in ("first", "newest", "oldest"):
             removed, freed, trashed = fd.remove_extras(self.groups, keep)
             self.assertEqual((removed, freed, trashed), (0, 0, 0))
+
+
+class DryRunTests(unittest.TestCase):
+    """--dry-run: preview a --delete run without deleting anything."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        build_fixture(self.root)
+        (self.groups, *_rest) = fd.find_duplicates(self.root)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def run_cli(self, *args):
+        return subprocess.run(
+            [sys.executable, str(SCRIPT), str(self.root), *args],
+            capture_output=True, text=True)
+
+    def test_plan_removal_matches_remove_extras(self):
+        # Same keepers, same byte counts as the real delete — the
+        # preview must describe exactly what --delete would do.
+        extras, freed, trashed = fd.plan_removal(self.groups, "first")
+        self.assertEqual(len(extras), 4)  # 2 from A, 1 from B, 1 from E
+        self.assertEqual(freed, 1200)
+        self.assertEqual(trashed, 0)
+        extras_t, freed_t, trashed_t = fd.plan_removal(
+            self.groups, "first", trash=True)
+        self.assertEqual((len(extras_t), freed_t, trashed_t),
+                         (4, 0, 1200))
+        removed, freed_r, trashed_r = fd.remove_extras(self.groups, "first")
+        self.assertEqual((removed, freed_r, trashed_r), (4, 1200, 0))
+
+    def test_plan_empty_dirs_matches_remove_empty_dirs(self):
+        (self.root / "sub").mkdir()
+        (self.root / "sub" / "d1.txt").write_bytes(b"A" * 100)
+        (self.root / "sub" / "d2.txt").write_bytes(b"A" * 100)
+        groups, *_ = fd.find_duplicates(self.root)
+        extras, _, _ = fd.plan_removal(groups, "first")
+        planned = fd.plan_empty_dirs(self.root, extras)
+        self.assertEqual([str(p.relative_to(self.root)) for p in planned],
+                         ["sub"])
+        fd.remove_extras(groups, "first")
+        self.assertEqual(fd.remove_empty_dirs(self.root), 1)
+
+    def test_cli_dry_run_deletes_nothing(self):
+        proc = self.run_cli("--delete", "--keep", "first", "--dry-run")
+        self.assertEqual(proc.returncode, 0)
+        self.assertIn("DRY RUN", proc.stdout)
+        self.assertIn("Would delete 4 duplicate file(s)", proc.stdout)
+        self.assertIn("freeing 1200 byte(s)", proc.stdout)
+        # Nothing was touched: every fixture file is still there.
+        for name in ("a1.txt", "a2.txt", "a3.txt", "b1.bin", "b2.bin",
+                     "c.txt", "e1.txt", "e2.txt"):
+            self.assertTrue((self.root / name).exists(), name)
+
+    def test_cli_dry_run_json(self):
+        proc = self.run_cli("--delete", "--keep", "first", "--dry-run",
+                            "--json")
+        self.assertEqual(proc.returncode, 0)
+        payload = json.loads(proc.stdout)
+        self.assertTrue(payload["dry_run"])
+        self.assertEqual(payload["would_remove"], 4)
+        self.assertEqual(payload["freed_bytes"], 1200)
+        self.assertEqual(len(payload["files"]), 4)
+        for name in ("a1.txt", "a2.txt", "a3.txt", "b1.bin", "b2.bin"):
+            self.assertTrue((self.root / name).exists(), name)
+
+    def test_cli_dry_run_trash_wording(self):
+        proc = self.run_cli("--delete", "--keep", "first", "--trash",
+                            "--dry-run")
+        self.assertEqual(proc.returncode, 0)
+        self.assertIn("Would move 4 duplicate file(s) to trash", proc.stdout)
+        self.assertTrue((self.root / "a2.txt").exists())
+
+    def test_cli_dry_run_requires_delete(self):
+        proc = self.run_cli("--dry-run")
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("--dry-run requires --delete", proc.stderr)
+
+    def test_cli_dry_run_no_duplicates_is_report(self):
+        (self.root / "a2.txt").unlink()
+        (self.root / "a3.txt").unlink()
+        (self.root / "b2.bin").unlink()
+        (self.root / "e2.txt").unlink()
+        proc = self.run_cli("--delete", "--keep", "first", "--dry-run")
+        self.assertEqual(proc.returncode, 0)
+        self.assertIn("No duplicate files found.", proc.stdout)
+
+
+class ParseSizeFiniteTests(unittest.TestCase):
+    """parse_size() must reject non-finite numbers with a clean usage
+    error: float("inf") parses fine, but int(inf) raises OverflowError,
+    which argparse does NOT convert into an error — so --min-size inf
+    used to crash with an uncaught traceback."""
+
+    def test_inf_and_nan_rejected(self):
+        import argparse
+        for bad in ("inf", "-inf", "infKB", "nan", "1e999", "1e300TB"):
+            with self.subTest(bad=bad):
+                with self.assertRaises(argparse.ArgumentTypeError):
+                    fd.parse_size(bad)
+
+    def test_cli_inf_is_usage_error_not_traceback(self):
+        proc = subprocess.run(
+            [sys.executable, str(SCRIPT), ".", "--min-size", "inf"],
+            capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("invalid size", proc.stderr)
+        self.assertNotIn("Traceback", proc.stderr)
+
+    def test_large_finite_sizes_still_work(self):
+        self.assertEqual(fd.parse_size("1e6"), 1_000_000)
+        self.assertEqual(fd.parse_size("1e6KB"), 1_000_000 * 1024)
 
 
 if __name__ == "__main__":

@@ -12,6 +12,7 @@ Usage:
     python find_duplicates.py PATH --delete --keep newest
     python find_duplicates.py PATH --delete --keep first --trash
     python find_duplicates.py PATH --delete --keep first --delete-empty-dirs
+    python find_duplicates.py PATH --delete --keep first --dry-run
 
 SIZE accepts plain bytes (1024) or a suffix: B, KB, MB, GB, TB
 (e.g. 1KB = 1024 bytes, 2.5MB = 2621440 bytes).
@@ -33,6 +34,7 @@ import argparse
 import fnmatch
 import hashlib
 import json
+import math
 import os
 import shutil
 import stat
@@ -45,6 +47,8 @@ try:
     from send2trash import send2trash
 except ImportError:  # optional dependency; fallback below handles it
     send2trash = None
+
+__version__ = "1.7.0"
 
 CHUNK_SIZE = 1024 * 1024  # 1 MiB read chunks
 
@@ -83,10 +87,24 @@ def parse_size(value) -> int:
         raise argparse.ArgumentTypeError(
             f"invalid size: {value!r} (expected a number optionally "
             f"followed by B, KB, MB, GB or TB)") from None
+    if not math.isfinite(number):
+        # float("inf") / float("nan") parse fine, but int(inf) raises
+        # OverflowError and int(nan) raises ValueError — and argparse
+        # only converts ValueError (not OverflowError) into a usage
+        # error, so --min-size inf used to crash with an uncaught
+        # traceback instead of "error: argument --min-size: ...".
+        raise argparse.ArgumentTypeError(
+            f"invalid size: {value!r} (must be a finite number)")
     if number < 0:
         raise argparse.ArgumentTypeError(
             f"invalid size: {value!r} (must be >= 0)")
-    return int(number * multiplier)
+    result = number * multiplier
+    if not math.isfinite(result):
+        # A finite number times a TB multiplier can still overflow to
+        # inf (e.g. 1e300TB); same clean error, not an OverflowError.
+        raise argparse.ArgumentTypeError(
+            f"invalid size: {value!r} (too large)")
+    return int(result)
 
 
 def _walk_error(exc: OSError) -> None:
@@ -439,6 +457,67 @@ def remove_extras(groups: list[list[Path]], keep: str,
     return removed, freed, trashed
 
 
+def plan_removal(groups: list[list[Path]], keep: str,
+                 trash: bool = False) -> tuple[list[Path], int, int]:
+    """What remove_extras() would do, without touching anything.
+
+    Returns (extras, freed_bytes, trashed_bytes): extras is the list of
+    paths that would be removed; with trash=True they count as trashed
+    instead of freed, exactly like remove_extras(). A file that
+    vanished between the scan and now is warned about and left out,
+    mirroring remove_extras() skipping it. Used by --dry-run.
+    """
+    extras: list[Path] = []
+    freed = 0
+    trashed = 0
+    for group in groups:
+        keeper = choose_keeper(group, keep)
+        for path in group:
+            if path == keeper:
+                continue
+            try:
+                size = path.stat().st_size
+            except OSError as exc:
+                print(f"warning: cannot stat {path}: {exc}", file=sys.stderr)
+                continue
+            extras.append(path)
+            if trash:
+                trashed += size
+            else:
+                freed += size
+    return extras, freed, trashed
+
+
+def plan_empty_dirs(root: Path,
+                    removed_files: list[Path]) -> list[Path]:
+    """Directories remove_empty_dirs() would remove after deleting
+    *removed_files*, without removing anything.
+
+    Same rule as remove_empty_dirs(): deepest first, a directory counts
+    when every entry left in it is a removed file or a subdirectory that
+    would itself be removed; the scan root itself is never removed.
+    Used by --dry-run with --delete-empty-dirs.
+    """
+    removed = set(removed_files)
+    would_empty: set[Path] = set()
+    result: list[Path] = []
+    for dirpath, _dirnames, _filenames in os.walk(root, topdown=False):
+        path = Path(dirpath)
+        if path == root:
+            continue
+        try:
+            entries = list(path.iterdir())
+        except OSError as exc:
+            print(f"warning: cannot list directory {path}: {exc}",
+                  file=sys.stderr)
+            continue
+        if all(entry in removed or entry in would_empty
+               for entry in entries):
+            would_empty.add(path)
+            result.append(path)
+    return result
+
+
 def format_bytes(n: int) -> str:
     """Human-readable size with binary units, e.g. 1835008 -> '1.75 MiB'."""
     units = ["B", "KiB", "MiB", "GiB", "TiB", "PiB"]
@@ -667,6 +746,13 @@ def build_parser() -> argparse.ArgumentParser:
              "Requires --keep. Without this flag nothing is deleted.",
     )
     parser.add_argument(
+        "--dry-run", action="store_true",
+        help="with --delete, show what would be deleted (which files, "
+             "how many bytes freed or trashed, which empty directories "
+             "would be removed) without deleting anything. "
+             "Requires --delete.",
+    )
+    parser.add_argument(
         "--trash", action="store_true",
         help="with --delete, move the removed files to the system trash "
              "instead of permanently deleting them (uses send2trash when "
@@ -689,6 +775,10 @@ def build_parser() -> argparse.ArgumentParser:
              "first path, the default), 'newest' (latest mtime) or "
              "'oldest' (earliest mtime)",
     )
+    parser.add_argument(
+        "--version", action="version",
+        version=f"%(prog)s {__version__}",
+    )
     return parser
 
 
@@ -708,6 +798,10 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     if args.trash and not args.delete:
         print("error: --trash requires --delete", file=sys.stderr)
+        return 2
+    if args.dry_run and not args.delete:
+        print("error: --dry-run requires --delete "
+              "(it previews a --delete run)", file=sys.stderr)
         return 2
     if args.delete_empty_dirs and not args.delete:
         print("error: --delete-empty-dirs requires --delete",
@@ -736,6 +830,46 @@ def main(argv: list[str] | None = None) -> int:
     if args.delete:
         if not groups:
             print(report(), end="")
+            return 0
+        if args.dry_run:
+            # Preview only: same keepers, sizes and empty-dir math as
+            # the real run, but nothing is deleted, trashed, or
+            # removed — so a --delete can be eyeballed first.
+            extras, freed, trashed = plan_removal(
+                groups, args.keep, trash=args.trash)
+            removed_dirs = plan_empty_dirs(args.path, extras) \
+                if args.delete_empty_dirs else []
+            if args.json:
+                print(json.dumps({
+                    "root": str(args.path),
+                    "dry_run": True,
+                    "would_remove": len(extras),
+                    "freed_bytes": freed,
+                    "trashed_bytes": trashed,
+                    "would_remove_empty_dirs": len(removed_dirs),
+                    "keep": args.keep,
+                    "destination": "trash" if args.trash else "permanent",
+                    "files": [str(p) for p in extras],
+                }, indent=2))
+            else:
+                verb = "move to trash" if args.trash else "delete"
+                print("DRY RUN — nothing will be deleted.")
+                for path in extras:
+                    print(f"  would {verb} {path}")
+                if args.trash:
+                    print(f"Would move {len(extras)} duplicate file(s) "
+                          f"to trash ({trashed} byte(s) held in trash; "
+                          f"disk space is freed only when the trash is "
+                          f"emptied) (kept: {args.keep})."
+                          + (f" Would remove "
+                             f"{len(removed_dirs)} empty directorie(s)."
+                             if removed_dirs else ""))
+                else:
+                    print(f"Would delete {len(extras)} duplicate file(s), "
+                          f"freeing {freed} byte(s) (kept: {args.keep})."
+                          + (f" Would remove "
+                             f"{len(removed_dirs)} empty directorie(s)."
+                             if removed_dirs else ""))
             return 0
         removed, freed, trashed = remove_extras(
             groups, args.keep, trash=args.trash)
