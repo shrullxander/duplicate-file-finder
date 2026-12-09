@@ -5,7 +5,8 @@ deleted-keeper fix, and the group-sort fix (groups sort by the size already
 known from the scan, instead of re-statting a group member), --dry-run
 (preview a --delete run without deleting anything), and the parse_size
 fix (non-finite sizes like inf/nan are a clean usage error, not an
-uncaught OverflowError traceback).
+uncaught OverflowError traceback), --hash-algo (pick the content hash),
+and the .trashinfo fix (DeletionDate is local time, not UTC).
 
 Run:  python -m unittest test_find_duplicates -v
 All fixtures use files of known sizes so the wasted-bytes arithmetic can
@@ -929,6 +930,126 @@ class ParseSizeFiniteTests(unittest.TestCase):
     def test_large_finite_sizes_still_work(self):
         self.assertEqual(fd.parse_size("1e6"), 1_000_000)
         self.assertEqual(fd.parse_size("1e6KB"), 1_000_000 * 1024)
+
+
+class HashAlgoTests(unittest.TestCase):
+    """--hash-algo (v1.8.0): pick the content hash for comparison."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        build_fixture(self.root)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_hash_of_matches_hashlib(self):
+        import hashlib
+        path = self.root / "a1.txt"
+        self.assertEqual(fd.hash_of(path, "sha256"),
+                         hashlib.sha256(b"A" * 100).hexdigest())
+        self.assertEqual(fd.hash_of(path, "md5"),
+                         hashlib.md5(b"A" * 100).hexdigest())
+        self.assertEqual(fd.hash_of(path, "sha1"),
+                         hashlib.sha1(b"A" * 100).hexdigest())
+        self.assertEqual(fd.hash_of(path, "blake2b"),
+                         hashlib.blake2b(b"A" * 100).hexdigest())
+        # Same file, different algorithms: different digests.
+        digests = {fd.hash_of(path, algo) for algo in fd.HASH_ALGOS}
+        self.assertEqual(len(digests), len(fd.HASH_ALGOS))
+
+    def test_sha256_of_is_hash_of_sha256(self):
+        path = self.root / "a1.txt"
+        self.assertEqual(fd.sha256_of(path), fd.hash_of(path, "sha256"))
+
+    def test_hash_of_unreadable_file_returns_none(self):
+        missing = self.root / "nope.txt"
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertIsNone(fd.hash_of(missing, "md5"))
+
+    def test_unknown_algo_is_clean_error(self):
+        with self.assertRaisesRegex(ValueError, "unknown hash algorithm"):
+            fd.hash_of(self.root / "a1.txt", "crc32")
+
+    def test_find_duplicates_agrees_across_algos(self):
+        # Every algorithm must find the same groups on the fixture:
+        # group A (3 x 100 B), group B (2 x 1000 B), group E (2 empty).
+        expected = sorted(
+            (sorted(str(p) for p in g) for g in
+             fd.find_duplicates(self.root)[0]))
+        for algo in fd.HASH_ALGOS:
+            groups, *_ = fd.find_duplicates(self.root, hash_algo=algo)
+            found = sorted(sorted(str(p) for p in g) for g in groups)
+            self.assertEqual(found, expected, msg=algo)
+
+    def test_cli_hash_algo_md5(self):
+        proc = subprocess.run(
+            [sys.executable, str(SCRIPT), str(self.root),
+             "--hash-algo", "md5", "--json"],
+            capture_output=True, text=True, timeout=30)
+        self.assertEqual(proc.returncode, 1)  # duplicates found
+        payload = json.loads(proc.stdout)
+        self.assertEqual(payload["hash_algo"], "md5")
+        self.assertEqual(payload["total_wasted_bytes"], 1200)
+        self.assertEqual(len(payload["groups"]), 3)
+
+    def test_cli_hash_algo_default_is_sha256(self):
+        proc = subprocess.run(
+            [sys.executable, str(SCRIPT), str(self.root), "--json"],
+            capture_output=True, text=True, timeout=30)
+        self.assertEqual(proc.returncode, 1)
+        self.assertEqual(json.loads(proc.stdout)["hash_algo"], "sha256")
+
+    def test_cli_hash_algo_bogus_is_usage_error(self):
+        proc = subprocess.run(
+            [sys.executable, str(SCRIPT), str(self.root),
+             "--hash-algo", "crc32"],
+            capture_output=True, text=True, timeout=30)
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("invalid choice", proc.stderr)
+        self.assertNotIn("Traceback", proc.stderr)
+
+
+class TrashInfoDateTests(unittest.TestCase):
+    """freedesktop .trashinfo DeletionDate (v1.8.0 fix): it used to be
+    written in UTC, which readers interpret as local time — on a WIB
+    machine the recorded deletion showed 7 hours in the past."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        build_fixture(self.root)
+        self._send2trash = fd.send2trash
+        fd.send2trash = None
+        self.home = tempfile.TemporaryDirectory()
+        self._home = os.environ.get("HOME")
+        os.environ["HOME"] = self.home.name
+
+    def tearDown(self):
+        fd.send2trash = self._send2trash
+        if self._home is None:
+            os.environ.pop("HOME", None)
+        else:
+            os.environ["HOME"] = self._home
+        self.home.cleanup()
+        self.tmp.cleanup()
+
+    def test_trashinfo_date_is_local_time(self):
+        from datetime import datetime
+        target = self.root / "a1.txt"
+        self.assertTrue(fd.move_to_trash(target))
+        info = (Path(self.home.name) / ".local" / "share" / "Trash"
+                / "info" / "a1.txt.trashinfo")
+        text = info.read_text(encoding="utf-8")
+        self.assertIn("Path=" + str(target.resolve()), text)
+        line = [ln for ln in text.splitlines()
+                if ln.startswith("DeletionDate=")][0]
+        written = datetime.strptime(line.split("=", 1)[1],
+                                    "%Y-%m-%dT%H:%M:%S")
+        # The written time must be local time, within a minute of now:
+        # UTC would be hours off wherever the local zone is not UTC.
+        local_now = datetime.now().astimezone().replace(tzinfo=None)
+        self.assertLess(abs((local_now - written).total_seconds()), 60)
 
 
 if __name__ == "__main__":

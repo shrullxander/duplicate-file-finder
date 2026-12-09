@@ -86,6 +86,19 @@ unparseable size is a usage error. The report counts skipped files
 (`Skipped N file(s) above --max-size.`), and the JSON report carries
 the same count as `skipped_above_max_size`.
 
+Pick a different content hash when SHA-256 is slower than you need:
+
+```bash
+python find_duplicates.py ~/Downloads --hash-algo md5
+```
+
+`--hash-algo` accepts `sha256` (default), `sha1`, `md5` or `blake2b`.
+`md5` is the fastest on very large scans and is safe here because files
+are grouped by size first — a false duplicate would need two different
+files with the same size *and* the same digest. The `--json` report
+names the algorithm used (`"hash_algo": "md5"`), so a report always
+says how its groups were established.
+
 ### Progress on large scans
 
 A scan of thousands of files can take a while and otherwise sits silent.

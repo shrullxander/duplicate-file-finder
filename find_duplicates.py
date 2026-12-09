@@ -13,6 +13,7 @@ Usage:
     python find_duplicates.py PATH --delete --keep first --trash
     python find_duplicates.py PATH --delete --keep first --delete-empty-dirs
     python find_duplicates.py PATH --delete --keep first --dry-run
+    python find_duplicates.py PATH --hash-algo md5
 
 SIZE accepts plain bytes (1024) or a suffix: B, KB, MB, GB, TB
 (e.g. 1KB = 1024 bytes, 2.5MB = 2621440 bytes).
@@ -22,6 +23,13 @@ of each copy, the group's total size (copies x size) and the bytes wasted
 (copies - 1) x size, plus a Size report summary at the end with the total
 wasted bytes across all groups. Pass --human-readable (-H) to show sizes
 as KiB / MiB / GiB instead of raw byte counts.
+
+Content is compared with SHA-256 by default (--hash-algo). The other
+choices (md5, sha1, blake2b) trade strength for speed on very large
+scans: md5 is the fastest and is fine here because files are grouped
+by size first — a false duplicate would need two different files with
+the same size AND the same digest. The JSON report names the algorithm
+used, so a report always says how its groups were established.
 
 Exit codes: 0 = no duplicates found (or delete run completed),
             1 = duplicates found (report mode only),
@@ -40,7 +48,7 @@ import shutil
 import stat
 import sys
 from collections import defaultdict
-from datetime import datetime, timezone
+from datetime import datetime
 from pathlib import Path
 
 try:
@@ -48,7 +56,7 @@ try:
 except ImportError:  # optional dependency; fallback below handles it
     send2trash = None
 
-__version__ = "1.7.0"
+__version__ = "1.8.0"
 
 CHUNK_SIZE = 1024 * 1024  # 1 MiB read chunks
 
@@ -134,9 +142,26 @@ def iter_files(root: Path):
             yield path
 
 
-def sha256_of(path: Path) -> str | None:
-    """SHA-256 hex digest of a file, or None if it cannot be read."""
-    digest = hashlib.sha256()
+HASH_ALGOS = ("sha256", "sha1", "md5", "blake2b")
+
+
+def hash_of(path: Path, algo: str = "sha256") -> str | None:
+    """Hex digest of a file with hash algorithm *algo*, or None if it
+    cannot be read.
+
+    ``hashlib.new(..., usedforsecurity=False)`` keeps md5 usable on
+    systems where OpenSSL is in FIPS mode (there md5 is refused for
+    security uses, but content comparison is not one — and the size
+    pre-filter means a false duplicate would need the same size AND
+    the same digest). An unknown algorithm raises ValueError with the
+    supported names instead of hashlib's terse message.
+    """
+    try:
+        digest = hashlib.new(algo, usedforsecurity=False)
+    except ValueError:
+        raise ValueError(
+            f"unknown hash algorithm {algo!r}; expected one of: "
+            + ", ".join(HASH_ALGOS)) from None
     try:
         with path.open("rb") as f:
             while True:
@@ -148,6 +173,11 @@ def sha256_of(path: Path) -> str | None:
         print(f"warning: cannot read {path}: {exc}", file=sys.stderr)
         return None
     return digest.hexdigest()
+
+
+def sha256_of(path: Path) -> str | None:
+    """SHA-256 hex digest of a file, or None if it cannot be read."""
+    return hash_of(path, "sha256")
 
 
 def _normalize_exclude(exclude) -> list[str]:
@@ -194,7 +224,8 @@ def _is_excluded(rel: Path, patterns: list[str]) -> bool:
 
 
 def find_duplicates(root: Path, min_size: int = 0, max_size: int | None = None,
-                    exclude=None, progress: bool = False):
+                    exclude=None, progress: bool = False,
+                    hash_algo: str = "sha256"):
     """Return a list of duplicate groups.
 
     Each group is a list of Path objects with identical content, sorted by
@@ -205,6 +236,11 @@ def find_duplicates(root: Path, min_size: int = 0, max_size: int | None = None,
     comma-separated string): files whose path relative to the root
     matches a pattern are skipped entirely — they are never hashed,
     grouped, reported, or deleted.
+
+    `hash_algo` is the content hash (one of HASH_ALGOS, default
+    "sha256"): the size pre-filter means only same-size files are ever
+    hashed, so a weaker/faster algorithm only has to separate files
+    that already share a size.
 
     With `progress=True`, progress lines are printed to stderr while the
     scan runs (every 200 files scanned, every 50 files hashed), so a
@@ -284,7 +320,7 @@ def find_duplicates(root: Path, min_size: int = 0, max_size: int | None = None,
         if len(paths) < 2:
             continue
         for path in paths:
-            digest = sha256_of(path)
+            digest = hash_of(path, hash_algo)
             if digest is None:
                 continue
             hashed += 1
@@ -394,12 +430,16 @@ def move_to_trash(path: Path) -> bool:
               file=sys.stderr)
         return False
     # freedesktop .trashinfo so file managers can offer "Restore".
+    # DeletionDate is LOCAL time: the trash spec's readers interpret
+    # the value as local time, so the old code's UTC timestamp showed
+    # a deletion 7 hours in the past on a WIB machine (and the entry
+    # sorted wrongly in file managers that order by deletion date).
     try:
         (trash_info / f"{dest_name}.trashinfo").write_text(
             "[Trash Info]\n"
             f"Path={path.resolve()}\n"
             "DeletionDate="
-            f"{datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%S')}\n",
+            f"{datetime.now().astimezone().strftime('%Y-%m-%dT%H:%M:%S')}\n",
             encoding="utf-8",
         )
     except OSError as exc:
@@ -661,10 +701,12 @@ def report_json(groups: list[list[Path]], scanned: int, root: Path,
                 skipped_hardlinks: int = 0,
                 skipped_excluded: int = 0,
                 skipped_non_regular: int = 0,
-                skipped_above_max: int = 0) -> str:
+                skipped_above_max: int = 0,
+                hash_algo: str = "sha256") -> str:
     payload = {
         "root": str(root),
         "scanned": scanned,
+        "hash_algo": hash_algo,
         "skipped_below_min_size": skipped_below_min,
         "skipped_above_max_size": skipped_above_max,
         "skipped_hardlinks": skipped_hardlinks,
@@ -730,6 +772,16 @@ def build_parser() -> argparse.ArgumentParser:
              "scanned, every 50 files hashed), so a large scan shows it "
              "is still working. Never affects stdout, so --json output "
              "stays parseable.",
+    )
+    parser.add_argument(
+        "--hash-algo", choices=list(HASH_ALGOS), default="sha256",
+        metavar="ALGO",
+        help="content hash for comparing files: sha256 (default), "
+             "sha1, md5 or blake2b. md5 is the fastest on very large "
+             "scans and is safe here because files are grouped by size "
+             "first — a false duplicate would need the same size AND "
+             "the same digest. The --json report names the algorithm "
+             "used.",
     )
     parser.add_argument(
         "--json", action="store_true",
@@ -812,7 +864,8 @@ def main(argv: list[str] | None = None) -> int:
         (groups, scanned, skipped, skipped_links, skipped_excluded,
          skipped_non_regular, skipped_above_max) = find_duplicates(
             args.path, args.min_size, max_size=args.max_size,
-            exclude=args.exclude, progress=args.progress)
+            exclude=args.exclude, progress=args.progress,
+            hash_algo=args.hash_algo)
     except (FileNotFoundError, NotADirectoryError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
@@ -821,7 +874,8 @@ def main(argv: list[str] | None = None) -> int:
         if args.json:
             return report_json(groups, scanned, args.path, skipped,
                                skipped_links, skipped_excluded,
-                               skipped_non_regular, skipped_above_max)
+                               skipped_non_regular, skipped_above_max,
+                               hash_algo=args.hash_algo)
         return report_text(groups, scanned, args.path, skipped,
                            skipped_links, skipped_excluded,
                            skipped_non_regular, skipped_above_max,
