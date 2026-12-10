@@ -159,6 +159,39 @@ python find_duplicates.py ~/Downloads --delete --keep newest
 python find_duplicates.py ~/Downloads --delete --keep oldest
 ```
 
+The `--keep-oldest` and `--keep-newest` flags are shorthands for
+`--keep oldest` and `--keep newest`:
+
+```bash
+python find_duplicates.py ~/Downloads --delete --keep-oldest
+python find_duplicates.py ~/Downloads --delete --keep-newest --trash
+```
+
+- The two flags cannot be used together, and neither can be combined
+  with `--keep` — both are usage errors (exit 2).
+- Both flags require `--delete` (like `--trash` and `--dry-run`);
+  without it they are a usage error (exit 2).
+- They compose with `--exclude`, `--min-size`, `--max-size`,
+  `--hash-algo`, `--dry-run`, `--trash`, and `--delete-empty-dirs`.
+
+Before anything is deleted, the report already says which copy would
+survive and why: the text report adds a `kept:` line to every group,
+and the `--json` report adds a `"kept"` field per group (the surviving
+path) alongside `"kept_policy"` and `"kept_reason"`:
+
+```
+Group 1: 3 files, 917504 byte(s) each, ...
+  /home/user/Downloads/photo.jpg
+  /home/user/Downloads/photo (1).jpg
+  /home/user/Downloads/backup/photo.jpg
+  kept: /home/user/Downloads/photo.jpg (oldest by modification time (2026-11-02T09:14:31))
+```
+
+The `--delete` summary (text and `--json`) lists the same kept files
+(`"kept_files"` in JSON), and `--dry-run` previews them before anything
+is removed. Pass `--keep oldest` or `--keep newest` in report mode
+(without `--delete`) to preview a different policy's keepers.
+
 There is no undo. Check the report first, back up anything important, and
 only then run `--delete`.
 
@@ -262,6 +295,10 @@ Deleted 2 duplicate file(s), freed 200 byte(s) (kept: first). Removed 2 empty di
   different file to this tool.
 - **Unreadable files are skipped with a warning**, not hashed and not
   reported. A duplicate you cannot read will not show up.
+- **An unreadable scan root is an error.** If the directory itself
+  cannot be listed (e.g. permission denied), the run exits 2 with an
+  error instead of reporting "No duplicate files found." for a tree
+  that was never looked at.
 - **Timestamps decide `--keep newest/oldest`.** If two copies have identical
   modification times, the tie is broken by the order Python's `max`/`min`
   encounters them (first in path order wins); do not rely on it for exact

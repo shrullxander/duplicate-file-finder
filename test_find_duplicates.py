@@ -6,7 +6,10 @@ known from the scan, instead of re-statting a group member), --dry-run
 (preview a --delete run without deleting anything), and the parse_size
 fix (non-finite sizes like inf/nan are a clean usage error, not an
 uncaught OverflowError traceback), --hash-algo (pick the content hash),
-and the .trashinfo fix (DeletionDate is local time, not UTC).
+and the .trashinfo fix (DeletionDate is local time, not UTC),
+--keep-oldest / --keep-newest keeper-policy flags (v1.9.0) with the
+per-group "kept" field in text and JSON reports, and the unreadable-root
+fix (a root that cannot be listed is an error, not an empty report).
 
 Run:  python -m unittest test_find_duplicates -v
 All fixtures use files of known sizes so the wasted-bytes arithmetic can
@@ -30,6 +33,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -1050,6 +1054,280 @@ class TrashInfoDateTests(unittest.TestCase):
         # UTC would be hours off wherever the local zone is not UTC.
         local_now = datetime.now().astimezone().replace(tzinfo=None)
         self.assertLess(abs((local_now - written).total_seconds()), 60)
+
+
+class KeeperFlagTests(unittest.TestCase):
+    """--keep-oldest / --keep-newest (v1.9.0): keeper-policy flags that
+    are shorthands for --keep oldest / --keep newest, plus the per-group
+    "kept" field (which copy survives, and why) in the text and JSON
+    reports.
+
+    Fixture: two groups with distinct mtimes so the keeper is
+    unambiguous under every policy — trio a/b/c (100 bytes, a oldest,
+    c newest) and pair x/y (50 bytes, x oldest, y newest).
+    """
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self._write("a.txt", b"D" * 100, 1_000_000_000)
+        self._write("b.txt", b"D" * 100, 1_000_000_100)
+        self._write("c.txt", b"D" * 100, 1_000_000_200)
+        self._write("x.bin", b"E" * 50, 1_000_000_050)
+        self._write("y.bin", b"E" * 50, 1_000_000_150)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _write(self, name, content, mtime):
+        path = self.root / name
+        path.write_bytes(content)
+        os.utime(path, (mtime, mtime))
+        return path
+
+    def run_cli(self, *args, env_extra=None):
+        env = dict(os.environ)
+        env.update(env_extra or {})
+        return subprocess.run(
+            [sys.executable, str(SCRIPT), str(self.root), *args],
+            capture_output=True, text=True, env=env)
+
+    def test_keep_oldest_deletes_newer_copies(self):
+        proc = self.run_cli("--delete", "--keep-oldest")
+        self.assertEqual(proc.returncode, 0)
+        self.assertTrue((self.root / "a.txt").exists())   # oldest kept
+        self.assertFalse((self.root / "b.txt").exists())
+        self.assertFalse((self.root / "c.txt").exists())
+        self.assertTrue((self.root / "x.bin").exists())   # oldest kept
+        self.assertFalse((self.root / "y.bin").exists())
+
+    def test_keep_newest_deletes_older_copies(self):
+        proc = self.run_cli("--delete", "--keep-newest")
+        self.assertEqual(proc.returncode, 0)
+        self.assertFalse((self.root / "a.txt").exists())
+        self.assertFalse((self.root / "b.txt").exists())
+        self.assertTrue((self.root / "c.txt").exists())   # newest kept
+        self.assertFalse((self.root / "x.bin").exists())
+        self.assertTrue((self.root / "y.bin").exists())   # newest kept
+
+    def test_keep_oldest_with_trash(self):
+        # Trashed copies go to the trash; the oldest copy stays.
+        home = tempfile.TemporaryDirectory()
+        proc = self.run_cli("--delete", "--keep-oldest", "--trash",
+                            env_extra={"HOME": home.name})
+        self.assertEqual(proc.returncode, 0)
+        self.assertTrue((self.root / "a.txt").exists())
+        self.assertTrue((self.root / "x.bin").exists())
+        self.assertFalse((self.root / "b.txt").exists())
+        self.assertFalse((self.root / "c.txt").exists())
+        self.assertFalse((self.root / "y.bin").exists())
+        trash_files = list(
+            (Path(home.name) / ".local" / "share" / "Trash"
+             / "files").iterdir())
+        self.assertEqual(len(trash_files), 3)  # b, c, y
+        home.cleanup()
+
+    def test_both_flags_is_usage_error(self):
+        proc = self.run_cli("--delete", "--keep-oldest", "--keep-newest")
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("--keep-oldest and --keep-newest cannot be used "
+                      "together", proc.stderr)
+        self.assertNotIn("Traceback", proc.stderr)
+
+    def test_flag_without_delete_is_usage_error(self):
+        for flag in ("--keep-oldest", "--keep-newest"):
+            with self.subTest(flag=flag):
+                proc = self.run_cli(flag)
+                self.assertEqual(proc.returncode, 2)
+                self.assertIn(f"{flag} requires --delete", proc.stderr)
+                self.assertNotIn("Traceback", proc.stderr)
+
+    def test_flag_with_trash_but_no_delete_is_usage_error(self):
+        proc = self.run_cli("--keep-oldest", "--trash")
+        self.assertEqual(proc.returncode, 2)
+        # --trash itself requires --delete, so either guard may fire;
+        # what matters is exit 2, not a delete run.
+        self.assertTrue((self.root / "a.txt").exists())
+        self.assertTrue((self.root / "b.txt").exists())
+
+    def test_flag_with_keep_is_usage_error(self):
+        proc = self.run_cli("--delete", "--keep-oldest", "--keep", "newest")
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("cannot be combined with --keep", proc.stderr)
+        proc = self.run_cli("--delete", "--keep-newest", "--keep", "first")
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("cannot be combined with --keep", proc.stderr)
+
+    def test_json_report_kept_field(self):
+        proc = self.run_cli("--json", "--keep", "oldest")
+        self.assertEqual(proc.returncode, 1)  # report mode
+        payload = json.loads(proc.stdout)
+        by_count = {g["count"]: g for g in payload["groups"]}
+        trio = by_count[3]
+        self.assertEqual(trio["kept"], str(self.root / "a.txt"))
+        self.assertEqual(trio["kept_policy"], "oldest")
+        self.assertTrue(
+            trio["kept_reason"].startswith(
+                "oldest by modification time ("))
+        pair = by_count[2]
+        self.assertEqual(pair["kept"], str(self.root / "x.bin"))
+        self.assertEqual(pair["kept_policy"], "oldest")
+        # Default policy is 'first': alphabetically-first path wins.
+        proc = self.run_cli("--json")
+        payload = json.loads(proc.stdout)
+        by_count = {g["count"]: g for g in payload["groups"]}
+        self.assertEqual(by_count[3]["kept"], str(self.root / "a.txt"))
+        self.assertEqual(by_count[3]["kept_policy"], "first")
+        self.assertEqual(by_count[3]["kept_reason"],
+                         "first path alphabetically")
+
+    def test_text_report_kept_line(self):
+        proc = self.run_cli("--keep", "newest")
+        self.assertEqual(proc.returncode, 1)  # report mode
+        self.assertIn(f"kept: {self.root / 'c.txt'} "
+                      f"(newest by modification time (", proc.stdout)
+        self.assertIn(f"kept: {self.root / 'y.bin'} "
+                      f"(newest by modification time (", proc.stdout)
+        proc = self.run_cli("--keep", "oldest")
+        self.assertIn(f"kept: {self.root / 'a.txt'} "
+                      f"(oldest by modification time (", proc.stdout)
+
+    def test_delete_text_summary_names_keepers(self):
+        proc = self.run_cli("--delete", "--keep-newest")
+        self.assertEqual(proc.returncode, 0)
+        self.assertIn("Deleted 3 duplicate file(s)", proc.stdout)
+        self.assertIn(f"kept: {self.root / 'c.txt'} "
+                      f"(newest by modification time (", proc.stdout)
+        self.assertIn(f"kept: {self.root / 'y.bin'} "
+                      f"(newest by modification time (", proc.stdout)
+
+    def test_delete_json_summary_lists_kept_files(self):
+        proc = self.run_cli("--delete", "--keep-newest", "--json")
+        self.assertEqual(proc.returncode, 0)
+        payload = json.loads(proc.stdout)
+        self.assertEqual(payload["removed"], 3)
+        self.assertEqual(payload["freed_bytes"], 250)
+        self.assertEqual(payload["kept_policy"], "newest")
+        self.assertEqual(sorted(payload["kept_files"]),
+                         sorted([str(self.root / "c.txt"),
+                                 str(self.root / "y.bin")]))
+
+    def test_dry_run_previews_keepers_without_deleting(self):
+        proc = self.run_cli("--delete", "--keep-oldest", "--dry-run")
+        self.assertEqual(proc.returncode, 0)
+        self.assertIn("DRY RUN", proc.stdout)
+        self.assertIn("Would delete 3 duplicate file(s)", proc.stdout)
+        self.assertIn("freeing 250 byte(s)", proc.stdout)
+        self.assertIn(f"kept: {self.root / 'a.txt'} "
+                      f"(oldest by modification time (", proc.stdout)
+        self.assertIn(f"kept: {self.root / 'x.bin'} "
+                      f"(oldest by modification time (", proc.stdout)
+        for name in ("a.txt", "b.txt", "c.txt", "x.bin", "y.bin"):
+            self.assertTrue((self.root / name).exists(), name)
+        proc = self.run_cli("--delete", "--keep-oldest", "--dry-run",
+                            "--json")
+        payload = json.loads(proc.stdout)
+        self.assertTrue(payload["dry_run"])
+        self.assertEqual(payload["would_remove"], 3)
+        self.assertEqual(payload["freed_bytes"], 250)
+        self.assertEqual(payload["kept_policy"], "oldest")
+        self.assertEqual(sorted(payload["kept_files"]),
+                         sorted([str(self.root / "a.txt"),
+                                 str(self.root / "x.bin")]))
+
+    def test_flag_composes_with_exclude(self):
+        self._write("l1.log", b"L" * 100, 1_000_000_000)
+        self._write("l2.log", b"L" * 100, 1_000_000_100)
+        proc = self.run_cli("--delete", "--keep-oldest",
+                            "--exclude", "*.log")
+        self.assertEqual(proc.returncode, 0)
+        # Excluded log pair survives whole; oldest of the rest kept.
+        self.assertTrue((self.root / "l1.log").exists())
+        self.assertTrue((self.root / "l2.log").exists())
+        self.assertTrue((self.root / "a.txt").exists())
+        self.assertFalse((self.root / "b.txt").exists())
+        self.assertFalse((self.root / "c.txt").exists())
+
+    def test_flag_composes_with_size_window_and_hash_algo(self):
+        # --min-size 60 drops the 50-byte pair; md5 still groups the
+        # 100-byte trio, whose oldest copy is kept.
+        proc = self.run_cli("--delete", "--keep-oldest",
+                            "--hash-algo", "md5", "--min-size", "60")
+        self.assertEqual(proc.returncode, 0)
+        self.assertTrue((self.root / "a.txt").exists())
+        self.assertFalse((self.root / "b.txt").exists())
+        self.assertFalse((self.root / "c.txt").exists())
+        self.assertTrue((self.root / "x.bin").exists())
+        self.assertTrue((self.root / "y.bin").exists())
+
+    def test_flag_composes_with_max_size(self):
+        self._write("big1.bin", b"G" * 1000, 1_000_000_000)
+        self._write("big2.bin", b"G" * 1000, 1_000_000_100)
+        proc = self.run_cli("--delete", "--keep-newest",
+                            "--max-size", "500")
+        self.assertEqual(proc.returncode, 0)
+        # 1000-byte pair is above --max-size: untouched.
+        self.assertTrue((self.root / "big1.bin").exists())
+        self.assertTrue((self.root / "big2.bin").exists())
+        # Trio processed: newest kept.
+        self.assertTrue((self.root / "c.txt").exists())
+        self.assertFalse((self.root / "a.txt").exists())
+        self.assertFalse((self.root / "b.txt").exists())
+
+
+class UnreadableRootTests(unittest.TestCase):
+    """Regression (v1.9.0 fix): a scan root that cannot be listed used
+    to report "No duplicate files found." with exit 0 — a clean bill
+    of health for a tree the scan never looked at, because os.walk
+    reports the listing failure through onerror and then yields
+    nothing. find_duplicates now probes the root listing up front and
+    raises, and main() turns that into a clean exit 2."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        (self.root / "a.txt").write_bytes(b"D" * 100)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _flaky_scandir(self):
+        real_scandir = os.scandir
+        calls = {"n": 0}
+
+        def flaky(path, *args, **kwargs):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                # The first scandir call is find_duplicates' probe of
+                # the root itself; fail it like an unreadable root.
+                raise PermissionError(13, "Permission denied", str(path))
+            return real_scandir(path, *args, **kwargs)
+
+        return flaky
+
+    def test_find_duplicates_raises_on_unreadable_root(self):
+        with mock.patch.object(os, "scandir", self._flaky_scandir()):
+            with self.assertRaises(PermissionError):
+                fd.find_duplicates(self.root)
+
+    def test_main_exits_2_not_empty_report(self):
+        with mock.patch.object(os, "scandir", self._flaky_scandir()):
+            out = io.StringIO()
+            err = io.StringIO()
+            with contextlib.redirect_stdout(out), \
+                    contextlib.redirect_stderr(err):
+                code = fd.main([str(self.root)])
+        self.assertEqual(code, 2)
+        self.assertIn("error:", err.getvalue())
+        self.assertIn("Permission denied", err.getvalue())
+        self.assertNotIn("Traceback", err.getvalue())
+        self.assertNotIn("No duplicate files found.", out.getvalue())
+
+    def test_readable_root_still_scans(self):
+        # The probe must not break a normal scan.
+        groups, scanned, *_ = fd.find_duplicates(self.root)
+        self.assertEqual(scanned, 1)
+        self.assertEqual(groups, [])
 
 
 if __name__ == "__main__":

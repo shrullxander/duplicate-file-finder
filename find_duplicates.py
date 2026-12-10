@@ -11,6 +11,8 @@ Usage:
         [--json] [--human-readable] [--exclude PATTERN ...] [--progress]
     python find_duplicates.py PATH --delete --keep newest
     python find_duplicates.py PATH --delete --keep first --trash
+    python find_duplicates.py PATH --delete --keep-oldest
+    python find_duplicates.py PATH --delete --keep-newest --trash
     python find_duplicates.py PATH --delete --keep first --delete-empty-dirs
     python find_duplicates.py PATH --delete --keep first --dry-run
     python find_duplicates.py PATH --hash-algo md5
@@ -56,7 +58,7 @@ try:
 except ImportError:  # optional dependency; fallback below handles it
     send2trash = None
 
-__version__ = "1.8.0"
+__version__ = "1.9.0"
 
 CHUNK_SIZE = 1024 * 1024  # 1 MiB read chunks
 
@@ -263,6 +265,16 @@ def find_duplicates(root: Path, min_size: int = 0, max_size: int | None = None,
     if not root.is_dir():
         raise NotADirectoryError(f"not a directory: {root}")
 
+    # Probe that the root directory can actually be listed. os.walk
+    # reports a listing failure through onerror and then yields
+    # nothing, so an unreadable root used to scan "successfully" with
+    # zero files and print "No duplicate files found." with exit 0 —
+    # a clean bill of health for a tree that was never looked at.
+    # Opening the directory here fails fast with the real error
+    # (e.g. PermissionError) instead; main() turns it into exit 2.
+    with os.scandir(root):
+        pass
+
     exclude_patterns = _normalize_exclude(exclude)
 
     # Pass 1: group by size. Files whose size is unique cannot have a
@@ -380,6 +392,29 @@ def choose_keeper(group: list[Path], keep: str) -> Path:
     if keep == "oldest":
         return min(statted, key=lambda item: item[1])[0]
     raise ValueError(f"unknown --keep policy: {keep!r}")
+
+
+def keeper_info(group: list[Path], keep: str) -> tuple[Path, str]:
+    """Return (keeper, reason) for a group under policy *keep*.
+
+    The keeper is the file choose_keeper() picks; the reason says why
+    it survived, so reports can show which copy is kept and why:
+    "first path alphabetically" for 'first', or "newest/oldest by
+    modification time (YYYY-MM-DDTHH:MM:SS)" with the keeper's local
+    mtime for the time-based policies. A keeper that vanished between
+    the scan and now (choose_keeper falls back to group[0] when no
+    member survives) still gets a reason, without a timestamp it
+    cannot supply.
+    """
+    keeper = choose_keeper(group, keep)
+    if keep == "first":
+        return keeper, "first path alphabetically"
+    try:
+        mtime = keeper.stat().st_mtime
+    except OSError:
+        return keeper, f"{keep} by modification time (file is gone)"
+    when = datetime.fromtimestamp(mtime).strftime("%Y-%m-%dT%H:%M:%S")
+    return keeper, f"{keep} by modification time ({when})"
 
 
 def _unique_trash_name(trash_files: Path, name: str) -> str:
@@ -638,13 +673,18 @@ def report_text(groups: list[list[Path]], scanned: int, root: Path,
                 skipped_excluded: int = 0,
                 skipped_non_regular: int = 0,
                 skipped_above_max: int = 0,
-                human_readable: bool = False) -> str:
+                human_readable: bool = False,
+                keep: str = "first") -> str:
     """Human-readable report, including a per-group size report.
 
     Each group line shows the size of one copy, the group's total size
     (copies x size) and the bytes wasted ((copies - 1) x size). The
     Size report section at the end repeats the per-group numbers in a
     compact table and gives the grand totals.
+
+    Each group also names the copy that would survive a --delete run
+    under the *keep* policy ("kept: <path> (<reason>)"), so the report
+    itself says which file is kept and why before anything is deleted.
     """
     if human_readable:
         fmt = format_bytes
@@ -681,6 +721,8 @@ def report_text(groups: list[list[Path]], scanned: int, root: Path,
                      f"({fmt(wasted_bytes(group))} wasted)")
         for path in group:
             lines.append(f"  {path}")
+        keeper, reason = keeper_info(group, keep)
+        lines.append(f"  kept: {keeper} ({reason})")
     lines.append("\nSize report")
     for i, group in enumerate(groups, 1):
         size = _group_size(group)
@@ -702,7 +744,28 @@ def report_json(groups: list[list[Path]], scanned: int, root: Path,
                 skipped_excluded: int = 0,
                 skipped_non_regular: int = 0,
                 skipped_above_max: int = 0,
-                hash_algo: str = "sha256") -> str:
+                hash_algo: str = "sha256",
+                keep: str = "first") -> str:
+    json_groups = []
+    for group in groups:
+        keeper, reason = keeper_info(group, keep)
+        json_groups.append({
+            "size_bytes": _group_size(group),
+            "size_human": format_bytes(_group_size(group)),
+            "count": len(group),
+            "total_bytes": total_bytes(group),
+            "total_bytes_human": format_bytes(total_bytes(group)),
+            "wasted_bytes": wasted_bytes(group),
+            "wasted_bytes_human": format_bytes(wasted_bytes(group)),
+            "files": [str(p) for p in group],
+            # Which copy a --delete run would keep under the keep
+            # policy, and why: "kept" is the surviving path,
+            # "kept_policy" the policy name, "kept_reason" the
+            # human-readable justification.
+            "kept": str(keeper),
+            "kept_policy": keep,
+            "kept_reason": reason,
+        })
     payload = {
         "root": str(root),
         "scanned": scanned,
@@ -712,19 +775,7 @@ def report_json(groups: list[list[Path]], scanned: int, root: Path,
         "skipped_hardlinks": skipped_hardlinks,
         "skipped_excluded": skipped_excluded,
         "skipped_non_regular": skipped_non_regular,
-        "groups": [
-            {
-                "size_bytes": _group_size(group),
-                "size_human": format_bytes(_group_size(group)),
-                "count": len(group),
-                "total_bytes": total_bytes(group),
-                "total_bytes_human": format_bytes(total_bytes(group)),
-                "wasted_bytes": wasted_bytes(group),
-                "wasted_bytes_human": format_bytes(wasted_bytes(group)),
-                "files": [str(p) for p in group],
-            }
-            for group in groups
-        ],
+        "groups": json_groups,
         "total_wasted_bytes": sum(wasted_bytes(g) for g in groups),
         "total_wasted_bytes_human": format_bytes(
             sum(wasted_bytes(g) for g in groups)),
@@ -822,10 +873,27 @@ def build_parser() -> argparse.ArgumentParser:
              "Requires --delete.",
     )
     parser.add_argument(
-        "--keep", choices=["first", "newest", "oldest"], default="first",
+        "--keep", choices=["first", "newest", "oldest"], default=None,
+        metavar="POLICY",
         help="which copy survives a --delete run: 'first' (alphabetically "
              "first path, the default), 'newest' (latest mtime) or "
-             "'oldest' (earliest mtime)",
+             "'oldest' (earliest mtime). The --keep-oldest / --keep-newest "
+             "flags are shorthands for --keep oldest / --keep newest and "
+             "cannot be combined with --keep or with each other.",
+    )
+    parser.add_argument(
+        "--keep-oldest", action="store_true",
+        help="shorthand for --keep oldest: keep the oldest copy (by "
+             "modification time) in each group and delete the rest. "
+             "Requires --delete; cannot be combined with --keep-newest "
+             "or --keep.",
+    )
+    parser.add_argument(
+        "--keep-newest", action="store_true",
+        help="shorthand for --keep newest: keep the newest copy (by "
+             "modification time) in each group and delete the rest. "
+             "Requires --delete; cannot be combined with --keep-oldest "
+             "or --keep.",
     )
     parser.add_argument(
         "--version", action="version",
@@ -859,6 +927,28 @@ def main(argv: list[str] | None = None) -> int:
         print("error: --delete-empty-dirs requires --delete",
               file=sys.stderr)
         return 2
+    if args.keep_oldest and args.keep_newest:
+        print("error: --keep-oldest and --keep-newest cannot be used "
+              "together", file=sys.stderr)
+        return 2
+    if (args.keep_oldest or args.keep_newest) and args.keep is not None:
+        print("error: --keep-oldest/--keep-newest cannot be combined "
+              "with --keep", file=sys.stderr)
+        return 2
+    if (args.keep_oldest or args.keep_newest) and not args.delete:
+        which = "--keep-oldest" if args.keep_oldest else "--keep-newest"
+        print(f"error: {which} requires --delete", file=sys.stderr)
+        return 2
+
+    # Effective keeper policy: the flags are shorthands for --keep
+    # oldest / --keep newest; --keep on its own wins when no flag is
+    # given; otherwise the default is 'first'.
+    if args.keep_oldest:
+        keep = "oldest"
+    elif args.keep_newest:
+        keep = "newest"
+    else:
+        keep = args.keep or "first"
 
     try:
         (groups, scanned, skipped, skipped_links, skipped_excluded,
@@ -866,7 +956,11 @@ def main(argv: list[str] | None = None) -> int:
             args.path, args.min_size, max_size=args.max_size,
             exclude=args.exclude, progress=args.progress,
             hash_algo=args.hash_algo)
-    except (FileNotFoundError, NotADirectoryError) as exc:
+    except OSError as exc:
+        # FileNotFoundError / NotADirectoryError from a bad path, and
+        # PermissionError from an unreadable scan root (see the
+        # scandir probe in find_duplicates): all are input errors,
+        # reported cleanly instead of a traceback.
         print(f"error: {exc}", file=sys.stderr)
         return 2
 
@@ -875,22 +969,26 @@ def main(argv: list[str] | None = None) -> int:
             return report_json(groups, scanned, args.path, skipped,
                                skipped_links, skipped_excluded,
                                skipped_non_regular, skipped_above_max,
-                               hash_algo=args.hash_algo)
+                               hash_algo=args.hash_algo, keep=keep)
         return report_text(groups, scanned, args.path, skipped,
                            skipped_links, skipped_excluded,
                            skipped_non_regular, skipped_above_max,
-                           human_readable=args.human_readable)
+                           human_readable=args.human_readable, keep=keep)
 
     if args.delete:
         if not groups:
             print(report(), end="")
             return 0
+        # Decide the keepers once, before anything is deleted, so the
+        # preview, the real run and the summaries all name the same
+        # surviving copies.
+        keepers = [keeper_info(group, keep) for group in groups]
         if args.dry_run:
             # Preview only: same keepers, sizes and empty-dir math as
             # the real run, but nothing is deleted, trashed, or
             # removed — so a --delete can be eyeballed first.
             extras, freed, trashed = plan_removal(
-                groups, args.keep, trash=args.trash)
+                groups, keep, trash=args.trash)
             removed_dirs = plan_empty_dirs(args.path, extras) \
                 if args.delete_empty_dirs else []
             if args.json:
@@ -901,7 +999,9 @@ def main(argv: list[str] | None = None) -> int:
                     "freed_bytes": freed,
                     "trashed_bytes": trashed,
                     "would_remove_empty_dirs": len(removed_dirs),
-                    "keep": args.keep,
+                    "keep": keep,
+                    "kept_policy": keep,
+                    "kept_files": [str(k) for k, _ in keepers],
                     "destination": "trash" if args.trash else "permanent",
                     "files": [str(p) for p in extras],
                 }, indent=2))
@@ -914,19 +1014,21 @@ def main(argv: list[str] | None = None) -> int:
                     print(f"Would move {len(extras)} duplicate file(s) "
                           f"to trash ({trashed} byte(s) held in trash; "
                           f"disk space is freed only when the trash is "
-                          f"emptied) (kept: {args.keep})."
+                          f"emptied) (kept: {keep})."
                           + (f" Would remove "
                              f"{len(removed_dirs)} empty directorie(s)."
                              if removed_dirs else ""))
                 else:
                     print(f"Would delete {len(extras)} duplicate file(s), "
-                          f"freeing {freed} byte(s) (kept: {args.keep})."
+                          f"freeing {freed} byte(s) (kept: {keep})."
                           + (f" Would remove "
                              f"{len(removed_dirs)} empty directorie(s)."
                              if removed_dirs else ""))
+                for keeper, reason in keepers:
+                    print(f"  kept: {keeper} ({reason})")
             return 0
         removed, freed, trashed = remove_extras(
-            groups, args.keep, trash=args.trash)
+            groups, keep, trash=args.trash)
         removed_dirs = 0
         if args.delete_empty_dirs:
             removed_dirs = remove_empty_dirs(args.path)
@@ -937,21 +1039,27 @@ def main(argv: list[str] | None = None) -> int:
                 "freed_bytes": freed,
                 "trashed_bytes": trashed,
                 "removed_empty_dirs": removed_dirs,
-                "keep": args.keep,
+                "keep": keep,
+                "kept_policy": keep,
+                "kept_files": [str(k) for k, _ in keepers],
                 "destination": "trash" if args.trash else "permanent",
             }, indent=2))
         elif args.trash:
             # Moving to trash frees no space until the trash is emptied.
             print(f"Moved {removed} duplicate file(s) to trash "
                   f"({trashed} byte(s) held in trash; disk space is freed "
-                  f"only when the trash is emptied) (kept: {args.keep})."
+                  f"only when the trash is emptied) (kept: {keep})."
                   + (f" Removed {removed_dirs} empty directorie(s)."
                      if removed_dirs else ""))
+            for keeper, reason in keepers:
+                print(f"  kept: {keeper} ({reason})")
         else:
             print(f"Deleted {removed} duplicate file(s), freed {freed} "
-                  f"byte(s) (kept: {args.keep})."
+                  f"byte(s) (kept: {keep})."
                   + (f" Removed {removed_dirs} empty directorie(s)."
                      if removed_dirs else ""))
+            for keeper, reason in keepers:
+                print(f"  kept: {keeper} ({reason})")
         return 0
 
     print(report(), end="")
