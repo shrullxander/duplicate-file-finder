@@ -16,6 +16,7 @@ Usage:
     python find_duplicates.py PATH --delete --keep first --delete-empty-dirs
     python find_duplicates.py PATH --delete --keep first --dry-run
     python find_duplicates.py PATH --hash-algo md5
+    python find_duplicates.py PATH --csv report.csv
 
 SIZE accepts plain bytes (1024) or a suffix: B, KB, MB, GB, TB
 (e.g. 1KB = 1024 bytes, 2.5MB = 2621440 bytes).
@@ -41,6 +42,7 @@ Exit codes: 0 = no duplicates found (or delete run completed),
 from __future__ import annotations
 
 import argparse
+import csv
 import fnmatch
 import hashlib
 import json
@@ -58,7 +60,7 @@ try:
 except ImportError:  # optional dependency; fallback below handles it
     send2trash = None
 
-__version__ = "1.9.0"
+__version__ = "1.10.0"
 
 CHUNK_SIZE = 1024 * 1024  # 1 MiB read chunks
 
@@ -786,6 +788,60 @@ def report_json(groups: list[list[Path]], scanned: int, root: Path,
     return json.dumps(payload, indent=2) + "\n"
 
 
+CSV_COLUMNS = ["group_id", "path", "size_bytes", "hash", "status"]
+
+
+def build_csv_rows(groups: list[list[Path]], keep: str,
+                   hash_algo: str = "sha256") -> list[dict]:
+    """One row per duplicate file for --csv: group id, path, size, the
+    content hash, and the file's status under the *keep* policy
+    ("kept" for the surviving copy, "duplicate" for the rest).
+
+    Files are hashed here, before any --delete run removes them, so
+    the hash column survives deletion; that means a --csv run hashes
+    each duplicate file a second time (once for the scan, once for the
+    CSV) — only when --csv is used. A file that cannot be hashed gets
+    an empty hash instead of breaking the export. The "path" value is
+    kept as a Path so callers can re-check it after a delete run.
+    """
+    rows: list[dict] = []
+    for group_id, group in enumerate(groups, 1):
+        keeper = choose_keeper(group, keep)
+        size = _group_size(group)
+        for path in group:
+            digest = hash_of(path, hash_algo) or ""
+            rows.append({
+                "group_id": group_id,
+                "path": path,
+                "size_bytes": size,
+                "hash": digest,
+                "status": "kept" if path == keeper else "duplicate",
+            })
+    return rows
+
+
+def write_csv_report(csv_path, rows: list[dict]) -> bool:
+    """Write *rows* (from build_csv_rows) to *csv_path* as CSV with the
+    header group_id,path,size_bytes,hash,status. Returns True on
+    success; on failure it prints the error and returns False instead
+    of raising, so the caller can decide the exit code. An empty
+    report (no duplicate groups) still writes the header row.
+    """
+    try:
+        with open(csv_path, "w", newline="", encoding="utf-8") as f:
+            writer = csv.writer(f)
+            writer.writerow(CSV_COLUMNS)
+            for row in rows:
+                writer.writerow([row["group_id"], str(row["path"]),
+                                 row["size_bytes"], row["hash"],
+                                 row["status"]])
+    except OSError as exc:
+        print(f"error: cannot write CSV report to {csv_path}: {exc}",
+              file=sys.stderr)
+        return False
+    return True
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Find duplicate files by content (SHA-256) and report "
@@ -842,6 +898,21 @@ def build_parser() -> argparse.ArgumentParser:
         "--human-readable", "-H", action="store_true",
         help="show sizes in human-readable units (KiB, MiB, GiB, ...) "
              "instead of raw byte counts in the text report",
+    )
+    parser.add_argument(
+        "--csv", default=None, metavar="FILE",
+        help="also write the duplicate report as CSV to FILE: one row "
+             "per duplicate file with group_id, path, size_bytes, hash "
+             "and status. In report mode the status is kept (the copy "
+             "that would survive a --delete run under the keep policy) "
+             "or duplicate; with --delete --dry-run it is kept or "
+             "would_delete (would_trash with --trash); after a real "
+             "--delete run it is kept, deleted / trashed, failed (the "
+             "file could not be removed and is still there) or gone "
+             "(it vanished before the run). Composes with --json, "
+             "--human-readable and --delete; the text/JSON report still "
+             "goes to stdout. Files are hashed once more for the CSV, "
+             "so only use it when you need the export.",
     )
     parser.add_argument(
         "--delete", action="store_true",
@@ -939,6 +1010,18 @@ def main(argv: list[str] | None = None) -> int:
         which = "--keep-oldest" if args.keep_oldest else "--keep-newest"
         print(f"error: {which} requires --delete", file=sys.stderr)
         return 2
+    if args.delete and args.keep is None \
+            and not args.keep_oldest and not args.keep_newest:
+        # The --delete help and the README both say --delete requires
+        # --keep, but the old code silently defaulted to 'first' here,
+        # so `--delete` with no keep policy at all permanently deleted
+        # files under a policy the user never chose. Deletion is the
+        # one irreversible action this tool does, so it now refuses
+        # instead of guessing which copy survives.
+        print("error: --delete requires --keep, --keep-oldest or "
+              "--keep-newest (choose which copy survives)",
+              file=sys.stderr)
+        return 2
 
     # Effective keeper policy: the flags are shorthands for --keep
     # oldest / --keep newest; --keep on its own wins when no flag is
@@ -964,6 +1047,12 @@ def main(argv: list[str] | None = None) -> int:
         print(f"error: {exc}", file=sys.stderr)
         return 2
 
+    # Build the --csv rows now, before any --delete run removes files:
+    # the hashes are taken while the files still exist, and the
+    # delete/dry-run branches below only update the status column.
+    csv_rows = build_csv_rows(groups, keep, args.hash_algo) \
+        if args.csv else None
+
     def report():
         if args.json:
             return report_json(groups, scanned, args.path, skipped,
@@ -978,6 +1067,9 @@ def main(argv: list[str] | None = None) -> int:
     if args.delete:
         if not groups:
             print(report(), end="")
+            if csv_rows is not None \
+                    and not write_csv_report(args.csv, csv_rows):
+                return 2
             return 0
         # Decide the keepers once, before anything is deleted, so the
         # preview, the real run and the summaries all name the same
@@ -1026,9 +1118,35 @@ def main(argv: list[str] | None = None) -> int:
                              if removed_dirs else ""))
                 for keeper, reason in keepers:
                     print(f"  kept: {keeper} ({reason})")
+            if csv_rows is not None:
+                for row in csv_rows:
+                    if row["status"] == "duplicate":
+                        row["status"] = ("would_trash" if args.trash
+                                         else "would_delete")
+                if not write_csv_report(args.csv, csv_rows):
+                    return 2
             return 0
+        # Which extras existed before the run, so the CSV can tell
+        # "deleted"/"trashed" from "gone" (already vanished before the
+        # run) and "failed" (still there afterwards).
+        existed_before: dict[Path, bool] = {}
+        if csv_rows is not None:
+            for row in csv_rows:
+                if row["status"] == "duplicate":
+                    existed_before[row["path"]] = row["path"].exists()
         removed, freed, trashed = remove_extras(
             groups, keep, trash=args.trash)
+        if csv_rows is not None:
+            for row in csv_rows:
+                if row["status"] != "duplicate":
+                    continue
+                if not existed_before[row["path"]]:
+                    row["status"] = "gone"
+                elif row["path"].exists():
+                    row["status"] = "failed"
+                else:
+                    row["status"] = ("trashed" if args.trash
+                                     else "deleted")
         removed_dirs = 0
         if args.delete_empty_dirs:
             removed_dirs = remove_empty_dirs(args.path)
@@ -1060,9 +1178,14 @@ def main(argv: list[str] | None = None) -> int:
                      if removed_dirs else ""))
             for keeper, reason in keepers:
                 print(f"  kept: {keeper} ({reason})")
+        if csv_rows is not None and not write_csv_report(args.csv,
+                                                         csv_rows):
+            return 2
         return 0
 
     print(report(), end="")
+    if csv_rows is not None and not write_csv_report(args.csv, csv_rows):
+        return 2
     return 1 if groups else 0
 
 

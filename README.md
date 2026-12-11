@@ -99,6 +99,43 @@ files with the same size *and* the same digest. The `--json` report
 names the algorithm used (`"hash_algo": "md5"`), so a report always
 says how its groups were established.
 
+### CSV export with `--csv`
+
+Write the duplicate report as a CSV file as well, one row per duplicate
+file, for spreadsheets or further scripting. The text or `--json`
+report still goes to stdout; the CSV is an extra artifact:
+
+```bash
+python find_duplicates.py ~/Downloads --csv report.csv
+```
+
+```csv
+group_id,path,size_bytes,hash,status
+1,/home/user/Downloads/photo.jpg,917504,9f2c...a41d,kept
+1,/home/user/Downloads/photo (1).jpg,917504,9f2c...a41d,duplicate
+1,/home/user/Downloads/backup/photo.jpg,917504,9f2c...a41d,duplicate
+2,/home/user/Downloads/empty1.txt,0,e3b0...b855,kept
+2,/home/user/Downloads/empty2.txt,0,e3b0...b855,duplicate
+```
+
+- `group_id` matches the group numbering in the text/`--json` report
+  (groups ordered by wasted bytes, largest first), `size_bytes` is the
+  size of one copy, and `hash` is the file's content hash under the
+  `--hash-algo` in use.
+- `status` is `kept` for the copy that would survive a `--delete` run
+  under the keep policy (default `first`) and `duplicate` for the rest
+  in report mode; with `--delete --dry-run` it is `kept` or
+  `would_delete` (`would_trash` with `--trash`); after a real
+  `--delete` run it is `kept`, `deleted` / `trashed`, `failed` (the
+  file could not be removed and is still there) or `gone` (it had
+  already vanished before the run).
+- With no duplicates the CSV still written, with just the header row.
+  An unwritable `--csv` path is an error (exit 2).
+- The CSV is written after the scan (and, with `--delete`, after the
+  delete run), so the `status` column always reflects what actually
+  happened. Files are hashed once more for the CSV, so a `--csv` run
+  does a little extra I/O — only use it when you need the export.
+
 ### Progress on large scans
 
 A scan of thousands of files can take a while and otherwise sits silent.

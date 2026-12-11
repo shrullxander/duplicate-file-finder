@@ -9,7 +9,10 @@ uncaught OverflowError traceback), --hash-algo (pick the content hash),
 and the .trashinfo fix (DeletionDate is local time, not UTC),
 --keep-oldest / --keep-newest keeper-policy flags (v1.9.0) with the
 per-group "kept" field in text and JSON reports, and the unreadable-root
-fix (a root that cannot be listed is an error, not an empty report).
+fix (a root that cannot be listed is an error, not an empty report),
+--csv export of the duplicate report (v1.10.0), and the --delete
+fix (v1.10.0): --delete with no keep policy used to silently delete
+under 'first' although its help and the README say it requires --keep.
 
 Run:  python -m unittest test_find_duplicates -v
 All fixtures use files of known sizes so the wasted-bytes arithmetic can
@@ -25,6 +28,8 @@ be checked exactly:
 """
 
 import contextlib
+import csv
+import hashlib
 import io
 import json
 import os
@@ -1328,6 +1333,212 @@ class UnreadableRootTests(unittest.TestCase):
         groups, scanned, *_ = fd.find_duplicates(self.root)
         self.assertEqual(scanned, 1)
         self.assertEqual(groups, [])
+
+
+class CsvReportTests(unittest.TestCase):
+    """--csv (v1.10.0): one row per duplicate file with group id, path,
+    size, content hash and kept/deleted status. Fixture groups order by
+    wasted bytes, so group 1 is B (1000 wasted), group 2 is A (200),
+    group 3 is E (0)."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        build_fixture(self.root)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def run_cli(self, *args):
+        return subprocess.run(
+            [sys.executable, str(SCRIPT), str(self.root), *args],
+            capture_output=True, text=True)
+
+    def read_csv(self, path):
+        with open(path, newline="", encoding="utf-8") as f:
+            return list(csv.DictReader(f))
+
+    def test_report_mode_csv_rows(self):
+        csv_path = self.root / "report.csv"
+        proc = self.run_cli("--csv", str(csv_path))
+        self.assertEqual(proc.returncode, 1)  # duplicates found
+        rows = self.read_csv(csv_path)
+        self.assertEqual(len(rows), 7)  # 2 from B, 3 from A, 2 from E
+        self.assertEqual([r["group_id"] for r in rows],
+                         ["1", "1", "2", "2", "2", "3", "3"])
+        by_group = {}
+        for row in rows:
+            by_group.setdefault(row["group_id"], []).append(row)
+        self.assertEqual(by_group["1"][0]["size_bytes"], "1000")
+        self.assertEqual(by_group["2"][0]["size_bytes"], "100")
+        self.assertEqual(by_group["3"][0]["size_bytes"], "0")
+        # One kept copy per group, the rest duplicate.
+        for gid, grows in by_group.items():
+            self.assertEqual(
+                [r["status"] for r in grows].count("kept"), 1, gid)
+            self.assertTrue(all(r["status"] in ("kept", "duplicate")
+                              for r in grows))
+        # The kept copy is the alphabetically-first path (the default
+        # 'first' policy) and the hash is the real content hash.
+        b_rows = by_group["1"]
+        kept = [r for r in b_rows if r["status"] == "kept"][0]
+        self.assertEqual(kept["path"], str(self.root / "b1.bin"))
+        self.assertEqual(kept["hash"],
+                         hashlib.sha256(b"B" * 1000).hexdigest())
+        self.assertEqual({r["hash"] for r in b_rows}, {kept["hash"]})
+        self.assertEqual(
+            {r["path"] for r in rows},
+            {str(self.root / n) for n in
+             ("a1.txt", "a2.txt", "a3.txt", "b1.bin", "b2.bin",
+              "e1.txt", "e2.txt")})
+
+    def test_csv_composes_with_json(self):
+        csv_path = self.root / "report.csv"
+        proc = self.run_cli("--json", "--csv", str(csv_path))
+        self.assertEqual(proc.returncode, 1)
+        payload = json.loads(proc.stdout)  # stdout stays pure JSON
+        self.assertEqual(len(payload["groups"]), 3)
+        self.assertEqual(len(self.read_csv(csv_path)), 7)
+
+    def test_csv_hash_algo_md5(self):
+        groups, *_ = fd.find_duplicates(self.root)
+        rows = fd.build_csv_rows(groups, "first", "md5")
+        # Group 1 is B; its hash must be the md5 of the file content.
+        self.assertEqual(rows[0]["hash"],
+                         hashlib.md5(b"B" * 1000).hexdigest())
+        self.assertEqual(rows[0]["status"], "kept")
+        self.assertEqual(rows[1]["status"], "duplicate")
+
+    def test_csv_no_duplicates_is_header_only(self):
+        for name in ("a2.txt", "a3.txt", "b2.bin", "e2.txt"):
+            (self.root / name).unlink()
+        csv_path = self.root / "report.csv"
+        proc = self.run_cli("--csv", str(csv_path))
+        self.assertEqual(proc.returncode, 0)
+        self.assertIn("No duplicate files found.", proc.stdout)
+        with open(csv_path, newline="", encoding="utf-8") as f:
+            self.assertEqual(list(csv.reader(f)),
+                             [["group_id", "path", "size_bytes", "hash",
+                               "status"]])
+
+    def test_csv_dry_run_statuses(self):
+        csv_path = self.root / "report.csv"
+        proc = self.run_cli("--delete", "--keep", "first", "--dry-run",
+                            "--csv", str(csv_path))
+        self.assertEqual(proc.returncode, 0)
+        rows = self.read_csv(csv_path)
+        statuses = sorted(r["status"] for r in rows)
+        self.assertEqual(statuses.count("kept"), 3)
+        self.assertEqual(statuses.count("would_delete"), 4)
+        # A dry run deletes nothing.
+        for name in ("a2.txt", "a3.txt", "b2.bin", "e2.txt"):
+            self.assertTrue((self.root / name).exists(), name)
+
+    def test_csv_dry_run_trash_statuses(self):
+        csv_path = self.root / "report.csv"
+        proc = self.run_cli("--delete", "--keep", "first", "--dry-run",
+                            "--trash", "--csv", str(csv_path))
+        self.assertEqual(proc.returncode, 0)
+        rows = self.read_csv(csv_path)
+        statuses = sorted(r["status"] for r in rows)
+        self.assertEqual(statuses.count("kept"), 3)
+        self.assertEqual(statuses.count("would_trash"), 4)
+
+    def test_csv_delete_statuses(self):
+        csv_path = self.root / "report.csv"
+        proc = self.run_cli("--delete", "--keep", "first",
+                            "--csv", str(csv_path))
+        self.assertEqual(proc.returncode, 0)
+        rows = self.read_csv(csv_path)
+        statuses = sorted(r["status"] for r in rows)
+        self.assertEqual(statuses.count("kept"), 3)
+        self.assertEqual(statuses.count("deleted"), 4)
+        # The deleted files are really gone, the keepers remain.
+        for name in ("a2.txt", "a3.txt", "b2.bin", "e2.txt"):
+            self.assertFalse((self.root / name).exists(), name)
+        for name in ("a1.txt", "b1.bin", "e1.txt"):
+            self.assertTrue((self.root / name).exists(), name)
+
+    def test_csv_trash_statuses(self):
+        home = Path(self.tmp.name) / "fakehome"
+        home.mkdir()
+        csv_path = self.root / "report.csv"
+        env = dict(os.environ, HOME=str(home))
+        proc = subprocess.run(
+            [sys.executable, str(SCRIPT), str(self.root),
+             "--delete", "--keep", "first", "--trash",
+             "--csv", str(csv_path)],
+            capture_output=True, text=True, env=env)
+        self.assertEqual(proc.returncode, 0)
+        rows = self.read_csv(csv_path)
+        statuses = sorted(r["status"] for r in rows)
+        self.assertEqual(statuses.count("kept"), 3)
+        self.assertEqual(statuses.count("trashed"), 4)
+        # The trashed files left the scanned tree.
+        for name in ("a2.txt", "a3.txt", "b2.bin", "e2.txt"):
+            self.assertFalse((self.root / name).exists(), name)
+
+    def test_csv_unwritable_path_is_exit_2(self):
+        proc = self.run_cli("--csv", str(self.root / "nope" / "r.csv"))
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("cannot write CSV report", proc.stderr)
+
+    def test_version_is_1_10_0(self):
+        self.assertEqual(fd.__version__, "1.10.0")
+        proc = subprocess.run(
+            [sys.executable, str(SCRIPT), "--version"],
+            capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 0)
+        self.assertIn("1.10.0", proc.stdout)
+
+
+class DeleteRequiresKeepTests(unittest.TestCase):
+    """Regression (v1.10.0 fix): --delete's help and the README both
+    say it requires --keep, but the old code silently defaulted to
+    'first' — so `--delete` with no keep policy at all permanently
+    deleted files under a policy the user never chose."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        build_fixture(self.root)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def run_cli(self, *args):
+        return subprocess.run(
+            [sys.executable, str(SCRIPT), str(self.root), *args],
+            capture_output=True, text=True)
+
+    def test_delete_without_keep_is_usage_error(self):
+        proc = self.run_cli("--delete")
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("--delete requires --keep", proc.stderr)
+        self.assertNotIn("Traceback", proc.stderr)
+        # Nothing was deleted.
+        for name in ("a1.txt", "a2.txt", "a3.txt", "b1.bin", "b2.bin",
+                     "e1.txt", "e2.txt"):
+            self.assertTrue((self.root / name).exists(), name)
+
+    def test_dry_run_without_keep_is_usage_error(self):
+        proc = self.run_cli("--delete", "--dry-run")
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("--delete requires --keep", proc.stderr)
+        for name in ("a2.txt", "b2.bin", "e2.txt"):
+            self.assertTrue((self.root / name).exists(), name)
+
+    def test_delete_with_keep_still_works(self):
+        proc = self.run_cli("--delete", "--keep", "first")
+        self.assertEqual(proc.returncode, 0)
+        self.assertIn("Deleted 4 duplicate file(s)", proc.stdout)
+        self.assertFalse((self.root / "a2.txt").exists())
+        self.assertTrue((self.root / "a1.txt").exists())
+
+    def test_delete_with_flag_shorthand_still_works(self):
+        proc = self.run_cli("--delete", "--keep-oldest")
+        self.assertEqual(proc.returncode, 0)
+        self.assertIn("Deleted 4 duplicate file(s)", proc.stdout)
 
 
 if __name__ == "__main__":
