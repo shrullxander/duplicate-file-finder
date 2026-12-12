@@ -12,7 +12,11 @@ per-group "kept" field in text and JSON reports, and the unreadable-root
 fix (a root that cannot be listed is an error, not an empty report),
 --csv export of the duplicate report (v1.10.0), and the --delete
 fix (v1.10.0): --delete with no keep policy used to silently delete
-under 'first' although its help and the README say it requires --keep.
+under 'first' although its help and the README say it requires --keep,
+--min-count (v1.11.0: only groups with N+ copies are reported or
+deleted), and the --csv collision fix (v1.11.0): --csv pointing at a
+duplicate file (worst case the keeper, after --delete removed every
+other copy) used to truncate it with the report, losing the content.
 
 Run:  python -m unittest test_find_duplicates -v
 All fixtures use files of known sizes so the wasted-bytes arithmetic can
@@ -1483,13 +1487,13 @@ class CsvReportTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 2)
         self.assertIn("cannot write CSV report", proc.stderr)
 
-    def test_version_is_1_10_0(self):
-        self.assertEqual(fd.__version__, "1.10.0")
+    def test_version_is_1_11_0(self):
+        self.assertEqual(fd.__version__, "1.11.0")
         proc = subprocess.run(
             [sys.executable, str(SCRIPT), "--version"],
             capture_output=True, text=True)
         self.assertEqual(proc.returncode, 0)
-        self.assertIn("1.10.0", proc.stdout)
+        self.assertIn("1.11.0", proc.stdout)
 
 
 class DeleteRequiresKeepTests(unittest.TestCase):
@@ -1539,6 +1543,201 @@ class DeleteRequiresKeepTests(unittest.TestCase):
         proc = self.run_cli("--delete", "--keep-oldest")
         self.assertEqual(proc.returncode, 0)
         self.assertIn("Deleted 4 duplicate file(s)", proc.stdout)
+
+
+class MinCountTests(unittest.TestCase):
+    """--min-count N (v1.11.0): only groups with N+ copies are
+    reported (text/--json/--csv) or touched by --delete. Fixture:
+    A = 3 copies, B and E = 2 copies each."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        build_fixture(self.root)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def run_cli(self, *args):
+        return subprocess.run(
+            [sys.executable, str(SCRIPT), str(self.root), *args],
+            capture_output=True, text=True)
+
+    def test_api_default_and_min_count_3(self):
+        groups, *_ = fd.find_duplicates(self.root)
+        self.assertEqual(len(groups), 3)
+        groups, *_ = fd.find_duplicates(self.root, min_count=2)
+        self.assertEqual(len(groups), 3)
+        groups, *_ = fd.find_duplicates(self.root, min_count=3)
+        self.assertEqual(len(groups), 1)
+        self.assertEqual([p.name for p in groups[0]],
+                         ["a1.txt", "a2.txt", "a3.txt"])
+        groups, *_ = fd.find_duplicates(self.root, min_count=4)
+        self.assertEqual(groups, [])
+
+    def test_api_min_count_below_2_raises(self):
+        for bad in (1, 0, -3):
+            with self.assertRaises(ValueError):
+                fd.find_duplicates(self.root, min_count=bad)
+
+    def test_cli_text_min_count_3(self):
+        proc = self.run_cli("--min-count", "3")
+        self.assertEqual(proc.returncode, 1)  # duplicates found
+        self.assertIn("Only groups with at least 3 copies", proc.stdout)
+        self.assertIn("Found 1 duplicate group(s), 3 files", proc.stdout)
+        self.assertIn("a1.txt", proc.stdout)
+        self.assertNotIn("b1.bin", proc.stdout)
+        self.assertNotIn("e1.txt", proc.stdout)
+        self.assertIn("Total wasted: 200 byte(s)", proc.stdout)
+
+    def test_cli_json_min_count_3(self):
+        proc = self.run_cli("--min-count", "3", "--json")
+        self.assertEqual(proc.returncode, 1)
+        payload = json.loads(proc.stdout)
+        self.assertEqual(payload["min_count"], 3)
+        self.assertEqual(len(payload["groups"]), 1)
+        self.assertEqual(payload["groups"][0]["count"], 3)
+        self.assertEqual(payload["total_wasted_bytes"], 200)
+
+    def test_cli_csv_min_count_3(self):
+        csv_path = self.root / "report.csv"
+        proc = self.run_cli("--min-count", "3", "--csv", str(csv_path))
+        self.assertEqual(proc.returncode, 1)
+        with open(csv_path, newline="", encoding="utf-8") as f:
+            rows = list(csv.DictReader(f))
+        self.assertEqual(len(rows), 3)
+        self.assertEqual({Path(r["path"]).name for r in rows},
+                         {"a1.txt", "a2.txt", "a3.txt"})
+
+    def test_cli_min_count_above_all_groups_exit_0(self):
+        proc = self.run_cli("--min-count", "4")
+        self.assertEqual(proc.returncode, 0)
+        self.assertIn("No duplicate files found.", proc.stdout)
+        self.assertIn("Only groups with at least 4 copies", proc.stdout)
+        proc = self.run_cli("--min-count", "4", "--json")
+        self.assertEqual(proc.returncode, 0)
+        self.assertEqual(json.loads(proc.stdout)["groups"], [])
+
+    def test_cli_invalid_min_count_is_usage_error(self):
+        for bad in ("1", "0", "-2", "abc", "2.5"):
+            proc = self.run_cli("--min-count", bad)
+            self.assertEqual(proc.returncode, 2, bad)
+            self.assertNotIn("Traceback", proc.stderr)
+
+    def test_cli_invalid_min_count_deletes_nothing(self):
+        proc = self.run_cli("--min-count", "1", "--delete",
+                            "--keep", "first")
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("--min-count must be >= 2", proc.stderr)
+        for name in ("a2.txt", "a3.txt", "b2.bin", "e2.txt"):
+            self.assertTrue((self.root / name).exists(), name)
+
+    def test_delete_min_count_3_leaves_pairs_untouched(self):
+        proc = self.run_cli("--min-count", "3", "--delete",
+                            "--keep", "first")
+        self.assertEqual(proc.returncode, 0)
+        self.assertIn("Deleted 2 duplicate file(s)", proc.stdout)
+        self.assertTrue((self.root / "a1.txt").exists())
+        self.assertFalse((self.root / "a2.txt").exists())
+        self.assertFalse((self.root / "a3.txt").exists())
+        # Groups below N are not touched at all.
+        for name in ("b1.bin", "b2.bin", "e1.txt", "e2.txt"):
+            self.assertTrue((self.root / name).exists(), name)
+
+    def test_delete_json_min_count_field(self):
+        proc = self.run_cli("--min-count", "3", "--delete",
+                            "--keep", "first", "--json")
+        self.assertEqual(proc.returncode, 0)
+        payload = json.loads(proc.stdout)
+        self.assertEqual(payload["min_count"], 3)
+        self.assertEqual(payload["removed"], 2)
+
+    def test_dry_run_min_count_3(self):
+        proc = self.run_cli("--min-count", "3", "--delete",
+                            "--keep", "first", "--dry-run", "--json")
+        self.assertEqual(proc.returncode, 0)
+        payload = json.loads(proc.stdout)
+        self.assertEqual(payload["min_count"], 3)
+        self.assertEqual(payload["would_remove"], 2)
+        for name in ("a2.txt", "a3.txt", "b2.bin", "e2.txt"):
+            self.assertTrue((self.root / name).exists(), name)
+
+
+class CsvCollisionTests(unittest.TestCase):
+    """Regression (v1.11.0 fix): --csv pointing at a duplicate file
+    used to truncate it with the report. With --delete --keep first
+    and --csv at the keeper, every other copy was deleted first and
+    then the survivor was overwritten — the content was lost entirely
+    while the summary claimed it was kept. Now it is a usage error
+    (exit 2) before anything is deleted or written, including via a
+    symlink or hard link alias of a group member."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        build_fixture(self.root)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def run_cli(self, *args):
+        return subprocess.run(
+            [sys.executable, str(SCRIPT), str(self.root), *args],
+            capture_output=True, text=True)
+
+    def assert_all_intact(self):
+        self.assertEqual((self.root / "a1.txt").read_bytes(), b"A" * 100)
+        for name in ("a2.txt", "a3.txt", "b1.bin", "b2.bin",
+                     "e1.txt", "e2.txt"):
+            self.assertTrue((self.root / name).exists(), name)
+
+    def test_csv_at_keeper_report_mode_refused(self):
+        proc = self.run_cli("--csv", str(self.root / "a1.txt"))
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("would overwrite it", proc.stderr)
+        self.assert_all_intact()
+
+    def test_csv_at_keeper_delete_refused_nothing_deleted(self):
+        proc = self.run_cli("--delete", "--keep", "first",
+                            "--csv", str(self.root / "a1.txt"))
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("would overwrite it", proc.stderr)
+        self.assert_all_intact()
+
+    def test_csv_at_duplicate_delete_refused(self):
+        proc = self.run_cli("--delete", "--keep", "first",
+                            "--csv", str(self.root / "a2.txt"))
+        self.assertEqual(proc.returncode, 2)
+        self.assert_all_intact()
+
+    def test_csv_symlink_to_keeper_refused(self):
+        link = self.root / "report.csv"
+        try:
+            link.symlink_to(self.root / "a1.txt")
+        except OSError:
+            self.skipTest("symlinks not available")
+        proc = self.run_cli("--delete", "--keep", "first",
+                            "--csv", str(link))
+        self.assertEqual(proc.returncode, 2)
+        self.assert_all_intact()
+
+    def test_csv_hardlink_to_keeper_refused(self):
+        link = self.root / "report.csv"
+        try:
+            os.link(self.root / "a1.txt", link)
+        except OSError:
+            self.skipTest("hard links not available")
+        proc = self.run_cli("--delete", "--keep", "first",
+                            "--csv", str(link))
+        self.assertEqual(proc.returncode, 2)
+        self.assert_all_intact()
+
+    def test_csv_path_collision_helper(self):
+        groups, *_ = fd.find_duplicates(self.root)
+        self.assertIsNone(
+            fd.csv_path_collision(self.root / "report.csv", groups))
+        hit = fd.csv_path_collision(self.root / "b2.bin", groups)
+        self.assertEqual(hit, self.root / "b2.bin")
 
 
 if __name__ == "__main__":

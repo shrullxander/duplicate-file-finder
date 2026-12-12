@@ -86,6 +86,23 @@ unparseable size is a usage error. The report counts skipped files
 (`Skipped N file(s) above --max-size.`), and the JSON report carries
 the same count as `skipped_above_max_size`.
 
+Only care about groups with many copies? `--min-count N` reports just
+the groups with at least `N` copies (`N` must be `>= 2`; the default
+is 2, i.e. every group):
+
+```bash
+# Ignore mere pairs; only show content that exists 3+ times
+python find_duplicates.py ~/Downloads --min-count 3
+```
+
+Groups below `N` are absent from the text, `--json` (which carries
+the threshold as `"min_count"`) and `--csv` reports, the wasted-bytes
+totals cover only the groups shown, and a `--delete` run leaves
+below-`N` groups completely untouched — so `--min-count 3 --delete
+--keep first` dedupes triples and up while every pair stays as it is.
+If no group reaches `N`, the run reports no duplicates (exit 0). An
+`N` below 2 is a usage error (exit 2).
+
 Pick a different content hash when SHA-256 is slower than you need:
 
 ```bash
@@ -131,6 +148,11 @@ group_id,path,size_bytes,hash,status
   already vanished before the run).
 - With no duplicates the CSV still written, with just the header row.
   An unwritable `--csv` path is an error (exit 2).
+- A `--csv` path that *is* one of the duplicate files (including via
+  a symlink or hard link to one) is refused with exit 2 before
+  anything is deleted or written: writing the report there would
+  truncate that copy — with `--delete` pointed at the keeper, it
+  would destroy the only surviving copy. Pick a different path.
 - The CSV is written after the scan (and, with `--delete`, after the
   delete run), so the `status` column always reflects what actually
   happened. Files are hashed once more for the CSV, so a `--csv` run
@@ -209,7 +231,8 @@ python find_duplicates.py ~/Downloads --delete --keep-newest --trash
 - Both flags require `--delete` (like `--trash` and `--dry-run`);
   without it they are a usage error (exit 2).
 - They compose with `--exclude`, `--min-size`, `--max-size`,
-  `--hash-algo`, `--dry-run`, `--trash`, and `--delete-empty-dirs`.
+  `--min-count`, `--hash-algo`, `--dry-run`, `--trash`, and
+  `--delete-empty-dirs`.
 
 Before anything is deleted, the report already says which copy would
 survive and why: the text report adds a `kept:` line to every group,
@@ -302,7 +325,7 @@ Deleted 2 duplicate file(s), freed 200 byte(s) (kept: first). Removed 2 empty di
 | ---- | ------- |
 | 0 | No duplicates found (or a `--delete` run completed) |
 | 1 | Duplicates found (report mode only) |
-| 2 | Usage / input error (missing path, not a directory, bad `--min-size` / `--max-size`) |
+| 2 | Usage / input error (missing path, not a directory, bad `--min-size` / `--max-size` / `--min-count`, `--csv` path overwriting a duplicate file) |
 
 ## Honest limits
 

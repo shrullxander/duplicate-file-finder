@@ -17,6 +17,7 @@ Usage:
     python find_duplicates.py PATH --delete --keep first --dry-run
     python find_duplicates.py PATH --hash-algo md5
     python find_duplicates.py PATH --csv report.csv
+    python find_duplicates.py PATH --min-count 3
 
 SIZE accepts plain bytes (1024) or a suffix: B, KB, MB, GB, TB
 (e.g. 1KB = 1024 bytes, 2.5MB = 2621440 bytes).
@@ -60,7 +61,7 @@ try:
 except ImportError:  # optional dependency; fallback below handles it
     send2trash = None
 
-__version__ = "1.10.0"
+__version__ = "1.11.0"
 
 CHUNK_SIZE = 1024 * 1024  # 1 MiB read chunks
 
@@ -229,7 +230,7 @@ def _is_excluded(rel: Path, patterns: list[str]) -> bool:
 
 def find_duplicates(root: Path, min_size: int = 0, max_size: int | None = None,
                     exclude=None, progress: bool = False,
-                    hash_algo: str = "sha256"):
+                    hash_algo: str = "sha256", min_count: int = 2):
     """Return a list of duplicate groups.
 
     Each group is a list of Path objects with identical content, sorted by
@@ -245,6 +246,12 @@ def find_duplicates(root: Path, min_size: int = 0, max_size: int | None = None,
     "sha256"): the size pre-filter means only same-size files are ever
     hashed, so a weaker/faster algorithm only has to separate files
     that already share a size.
+
+    `min_count` (default 2) is the smallest group reported: only
+    groups with at least that many copies are returned, so
+    `min_count=3` ignores mere pairs entirely — they are not reported
+    and, in a --delete run, not touched. It must be >= 2 (a group of
+    one is not a duplicate); anything smaller raises ValueError.
 
     With `progress=True`, progress lines are printed to stderr while the
     scan runs (every 200 files scanned, every 50 files hashed), so a
@@ -262,6 +269,8 @@ def find_duplicates(root: Path, min_size: int = 0, max_size: int | None = None,
     for reading, and opening a FIFO blocks until a writer appears, so
     scanning a directory with a FIFO used to hang the whole run.
     """
+    if min_count < 2:
+        raise ValueError(f"min_count must be >= 2, got {min_count!r}")
     if not root.exists():
         raise FileNotFoundError(f"path does not exist: {root}")
     if not root.is_dir():
@@ -331,7 +340,9 @@ def find_duplicates(root: Path, min_size: int = 0, max_size: int | None = None,
     by_hash: dict[tuple[int, str], list[Path]] = defaultdict(list)
     hashed = 0
     for size, paths in by_size.items():
-        if len(paths) < 2:
+        # A size bucket smaller than min_count can never yield a
+        # group of min_count copies, so don't hash it at all.
+        if len(paths) < min_count:
             continue
         for path in paths:
             digest = hash_of(path, hash_algo)
@@ -352,7 +363,7 @@ def find_duplicates(root: Path, min_size: int = 0, max_size: int | None = None,
     sized_groups = [
         (size, sorted(paths))
         for (size, _digest), paths in by_hash.items()
-        if len(paths) > 1
+        if len(paths) >= min_count
     ]
     sized_groups.sort(
         key=lambda item: item[0] * (len(item[1]) - 1), reverse=True)
@@ -676,7 +687,8 @@ def report_text(groups: list[list[Path]], scanned: int, root: Path,
                 skipped_non_regular: int = 0,
                 skipped_above_max: int = 0,
                 human_readable: bool = False,
-                keep: str = "first") -> str:
+                keep: str = "first",
+                min_count: int = 2) -> str:
     """Human-readable report, including a per-group size report.
 
     Each group line shows the size of one copy, the group's total size
@@ -706,6 +718,9 @@ def report_text(groups: list[list[Path]], scanned: int, root: Path,
     if skipped_non_regular:
         lines.append(f"Skipped {skipped_non_regular} non-regular file(s) "
                      f"(FIFOs, sockets, device files).")
+    if min_count > 2:
+        lines.append(f"Only groups with at least {min_count} copies "
+                     f"are shown (--min-count {min_count}).")
     if not groups:
         lines.append("No duplicate files found.")
         return "\n".join(lines) + "\n"
@@ -747,7 +762,8 @@ def report_json(groups: list[list[Path]], scanned: int, root: Path,
                 skipped_non_regular: int = 0,
                 skipped_above_max: int = 0,
                 hash_algo: str = "sha256",
-                keep: str = "first") -> str:
+                keep: str = "first",
+                min_count: int = 2) -> str:
     json_groups = []
     for group in groups:
         keeper, reason = keeper_info(group, keep)
@@ -772,6 +788,7 @@ def report_json(groups: list[list[Path]], scanned: int, root: Path,
         "root": str(root),
         "scanned": scanned,
         "hash_algo": hash_algo,
+        "min_count": min_count,
         "skipped_below_min_size": skipped_below_min,
         "skipped_above_max_size": skipped_above_max,
         "skipped_hardlinks": skipped_hardlinks,
@@ -842,6 +859,46 @@ def write_csv_report(csv_path, rows: list[dict]) -> bool:
     return True
 
 
+def csv_path_collision(csv_path, groups: list[list[Path]]) -> Path | None:
+    """The duplicate file *csv_path* would overwrite, or None.
+
+    Writing the CSV report truncates its target, so pointing --csv at
+    a file in a duplicate group destroys that copy — and with
+    --delete, pointing it at the keeper used to delete every other
+    copy first and then overwrite the survivor with the report,
+    losing the content entirely while claiming it was "kept".
+    Symlinks are resolved and hard links are caught by comparing
+    (device, inode), so an alias of a group member collides too.
+    """
+    target = Path(csv_path)
+    try:
+        resolved = target.resolve()
+    except OSError:
+        resolved = target.absolute()
+    target_inode = None
+    try:
+        st = target.stat()
+        target_inode = (st.st_dev, st.st_ino)
+    except OSError:
+        pass
+    for group in groups:
+        for path in group:
+            try:
+                if path.resolve() == resolved:
+                    return path
+            except OSError:
+                if path.absolute() == resolved:
+                    return path
+            if target_inode is not None:
+                try:
+                    st = path.stat()
+                except OSError:
+                    continue
+                if (st.st_dev, st.st_ino) == target_inode:
+                    return path
+    return None
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Find duplicate files by content (SHA-256) and report "
@@ -862,6 +919,14 @@ def build_parser() -> argparse.ArgumentParser:
              "e.g. 10MB. Useful to skip huge files (VM images, videos) "
              "and only dedupe the small stuff. Combine with --min-size "
              "to scan a size window; --max-size must be >= --min-size.",
+    )
+    parser.add_argument(
+        "--min-count", type=int, default=2, metavar="N",
+        help="only report duplicate groups with at least N copies "
+             "(default: 2, i.e. every group). N must be >= 2. "
+             "--min-count 3 ignores mere pairs: they are absent from "
+             "the text, --json and --csv reports, and a --delete run "
+             "leaves them completely untouched.",
     )
     parser.add_argument(
         "--exclude", "-e", action="append", default=None,
@@ -976,6 +1041,10 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
 
+    if args.min_count < 2:
+        print("error: --min-count must be >= 2 "
+              "(a group of one is not a duplicate)", file=sys.stderr)
+        return 2
     if args.min_size < 0:
         print("error: --min-size must be >= 0", file=sys.stderr)
         return 2
@@ -1038,7 +1107,7 @@ def main(argv: list[str] | None = None) -> int:
          skipped_non_regular, skipped_above_max) = find_duplicates(
             args.path, args.min_size, max_size=args.max_size,
             exclude=args.exclude, progress=args.progress,
-            hash_algo=args.hash_algo)
+            hash_algo=args.hash_algo, min_count=args.min_count)
     except OSError as exc:
         # FileNotFoundError / NotADirectoryError from a bad path, and
         # PermissionError from an unreadable scan root (see the
@@ -1046,6 +1115,18 @@ def main(argv: list[str] | None = None) -> int:
         # reported cleanly instead of a traceback.
         print(f"error: {exc}", file=sys.stderr)
         return 2
+
+    if args.csv:
+        collision = csv_path_collision(args.csv, groups)
+        if collision is not None:
+            # Refuse before anything is reported, deleted or written:
+            # the CSV would truncate a duplicate file (see
+            # csv_path_collision), possibly the only surviving copy.
+            print(f"error: --csv path {args.csv} is the duplicate file "
+                  f"{collision}; writing the report there would "
+                  f"overwrite it. Choose a different --csv path.",
+                  file=sys.stderr)
+            return 2
 
     # Build the --csv rows now, before any --delete run removes files:
     # the hashes are taken while the files still exist, and the
@@ -1058,11 +1139,13 @@ def main(argv: list[str] | None = None) -> int:
             return report_json(groups, scanned, args.path, skipped,
                                skipped_links, skipped_excluded,
                                skipped_non_regular, skipped_above_max,
-                               hash_algo=args.hash_algo, keep=keep)
+                               hash_algo=args.hash_algo, keep=keep,
+                               min_count=args.min_count)
         return report_text(groups, scanned, args.path, skipped,
                            skipped_links, skipped_excluded,
                            skipped_non_regular, skipped_above_max,
-                           human_readable=args.human_readable, keep=keep)
+                           human_readable=args.human_readable, keep=keep,
+                           min_count=args.min_count)
 
     if args.delete:
         if not groups:
@@ -1093,6 +1176,7 @@ def main(argv: list[str] | None = None) -> int:
                     "would_remove_empty_dirs": len(removed_dirs),
                     "keep": keep,
                     "kept_policy": keep,
+                    "min_count": args.min_count,
                     "kept_files": [str(k) for k, _ in keepers],
                     "destination": "trash" if args.trash else "permanent",
                     "files": [str(p) for p in extras],
@@ -1159,6 +1243,7 @@ def main(argv: list[str] | None = None) -> int:
                 "removed_empty_dirs": removed_dirs,
                 "keep": keep,
                 "kept_policy": keep,
+                "min_count": args.min_count,
                 "kept_files": [str(k) for k, _ in keepers],
                 "destination": "trash" if args.trash else "permanent",
             }, indent=2))
