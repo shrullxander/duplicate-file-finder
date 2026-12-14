@@ -16,7 +16,15 @@ under 'first' although its help and the README say it requires --keep,
 --min-count (v1.11.0: only groups with N+ copies are reported or
 deleted), and the --csv collision fix (v1.11.0): --csv pointing at a
 duplicate file (worst case the keeper, after --delete removed every
-other copy) used to truncate it with the report, losing the content.
+other copy) used to truncate it with the report, losing the content,
+--newer-than / --older-than mtime filters (v1.12.0: date, date-time,
+or duration-ago cutoffs), and the --csv preflight fix (v1.12.0): an
+unwritable --csv path used to be discovered only after --delete had
+already removed the duplicates, --same-name (v1.13.0: group only
+identical basenames, exact/case-sensitive, plus identical content),
+and the keeper-replaced fix (v1.13.0): a group member replaced by a
+directory or symlink used to be picked as keeper, so --delete
+removed every real remaining copy.
 
 Run:  python -m unittest test_find_duplicates -v
 All fixtures use files of known sizes so the wasted-bytes arithmetic can
@@ -40,7 +48,9 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
 
@@ -69,7 +79,7 @@ class SizeReportTests(unittest.TestCase):
         build_fixture(self.root)
         (self.groups, self.scanned, self.skipped, self.links,
          self.excluded, self.nonreg,
-         self.skipped_max) = fd.find_duplicates(self.root)
+         self.skipped_max, self.skipped_time) = fd.find_duplicates(self.root)
 
     def tearDown(self):
         self.tmp.cleanup()
@@ -196,7 +206,7 @@ class RegressionTests(unittest.TestCase):
     def test_hard_link_is_not_a_duplicate(self):
         (self.root / "orig.txt").write_bytes(b"X" * 64)
         os.link(self.root / "orig.txt", self.root / "link.txt")
-        groups, scanned, _, skipped_links, _, _, _ = fd.find_duplicates(
+        groups, scanned, _, skipped_links, _, _, _, _ = fd.find_duplicates(
             self.root)
         self.assertEqual(groups, [])
         self.assertEqual(scanned, 2)
@@ -206,7 +216,7 @@ class RegressionTests(unittest.TestCase):
         (self.root / "orig.txt").write_bytes(b"X" * 64)
         os.link(self.root / "orig.txt", self.root / "link.txt")
         (self.root / "copy.txt").write_bytes(b"X" * 64)
-        groups, _, _, skipped_links, _, _, _ = fd.find_duplicates(self.root)
+        groups, _, _, skipped_links, _, _, _, _ = fd.find_duplicates(self.root)
         self.assertEqual(len(groups), 1)
         self.assertEqual(len(groups[0]), 2)  # orig + copy, not the hard link
         self.assertEqual(skipped_links, 1)
@@ -214,17 +224,17 @@ class RegressionTests(unittest.TestCase):
     def test_same_size_different_content_not_grouped(self):
         (self.root / "a.bin").write_bytes(b"A" * 100)
         (self.root / "b.bin").write_bytes(b"B" * 100)
-        groups, _, _, _, _, _, _ = fd.find_duplicates(self.root)
+        groups, _, _, _, _, _, _, _ = fd.find_duplicates(self.root)
         self.assertEqual(groups, [])
 
     def test_min_size_excludes_empty_group(self):
         (self.root / "e1.txt").write_bytes(b"")
         (self.root / "e2.txt").write_bytes(b"")
-        groups, _, skipped, _, _, _, _ = fd.find_duplicates(
+        groups, _, skipped, _, _, _, _, _ = fd.find_duplicates(
             self.root, min_size=1)
         self.assertEqual(groups, [])
         self.assertEqual(skipped, 2)
-        groups, _, _, _, _, _, _ = fd.find_duplicates(self.root, min_size=0)
+        groups, _, _, _, _, _, _, _ = fd.find_duplicates(self.root, min_size=0)
         self.assertEqual(len(groups), 1)
 
     def test_unreadable_directory_warns(self):
@@ -244,7 +254,7 @@ class TrashAccountingTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp.name)
         build_fixture(self.root)
-        self.groups, _, _, _, _, _, _ = fd.find_duplicates(self.root)
+        self.groups, _, _, _, _, _, _, _ = fd.find_duplicates(self.root)
         # Force the freedesktop fallback (send2trash is not installed in
         # this environment, but be explicit) and point HOME at a temp dir
         # so the test never touches the real trash.
@@ -353,14 +363,14 @@ class ExcludeTests(unittest.TestCase):
         return fd.find_duplicates(self.root, exclude=list(exclude))
 
     def test_exclude_by_extension_at_any_depth(self):
-        groups, scanned, _, _, excluded, _, _ = self._scan("*.log")
+        groups, scanned, _, _, excluded, _, _, _ = self._scan("*.log")
         self.assertEqual(excluded, 4)   # a1, a2, sub/c1, sub/c2
         self.assertEqual(scanned, 6)    # b1, b2, d1, d2, x, y
         self.assertEqual(len(groups), 3)  # b, node_modules, tmp groups
         self.assertFalse(any(p.suffix == ".log" for g in groups for p in g))
 
     def test_exclude_comma_separated_and_repeatable(self):
-        groups, scanned, _, _, excluded, _, _ = self._scan(
+        groups, scanned, _, _, excluded, _, _, _ = self._scan(
             "*.log,*.tmp", "node_modules")
         self.assertEqual(excluded, 8)
         self.assertEqual(scanned, 2)  # only b1, b2
@@ -368,20 +378,20 @@ class ExcludeTests(unittest.TestCase):
         self.assertEqual([p.name for p in groups[0]], ["b1.txt", "b2.txt"])
 
     def test_exclude_directory_name_skips_whole_tree(self):
-        groups, _, _, _, excluded, _, _ = self._scan("node_modules")
+        groups, _, _, _, excluded, _, _, _ = self._scan("node_modules")
         self.assertEqual(excluded, 2)
         self.assertEqual(len(groups), 3)  # log (4 files), b, tmp groups
         self.assertFalse(any("node_modules" in p.parts
                              for g in groups for p in g))
 
     def test_exclude_relative_path_pattern(self):
-        groups, _, _, _, excluded, _, _ = self._scan("sub/*.tmp")
+        groups, _, _, _, excluded, _, _, _ = self._scan("sub/*.tmp")
         self.assertEqual(excluded, 2)
         self.assertEqual(len(groups), 3)  # log (4 files), b, node_modules
         self.assertFalse(any(p.suffix == ".tmp" for g in groups for p in g))
 
     def test_excluded_files_absent_from_reports(self):
-        groups, scanned, skipped, links, excluded, nonreg, skipped_max = self._scan(
+        groups, scanned, skipped, links, excluded, nonreg, skipped_max, _ = self._scan(
             "*.log")
         text = fd.report_text(groups, scanned, self.root, skipped, links,
                               excluded, nonreg)
@@ -610,7 +620,7 @@ class DeletedGroupMemberTests(unittest.TestCase):
         build_fixture(self.root)
         (self.groups, self.scanned, self.skipped, self.links,
          self.excluded, self.nonreg,
-         self.skipped_max) = fd.find_duplicates(self.root)
+         self.skipped_max, self.skipped_time) = fd.find_duplicates(self.root)
 
     def tearDown(self):
         self.tmp.cleanup()
@@ -702,7 +712,7 @@ class MaxSizeTests(unittest.TestCase):
     def test_max_size_excludes_large_group(self):
         # Group B (1000 bytes) is above 500; groups A (100) and E (0)
         # survive, and the two B files are counted separately.
-        groups, scanned, _, _, _, _, skipped_max = fd.find_duplicates(
+        groups, scanned, _, _, _, _, skipped_max, _ = fd.find_duplicates(
             self.root, max_size=500)
         self.assertEqual(scanned, 8)
         self.assertEqual(skipped_max, 2)
@@ -710,7 +720,7 @@ class MaxSizeTests(unittest.TestCase):
         self.assertEqual([fd.wasted_bytes(g) for g in groups], [200, 0])
 
     def test_max_size_zero_keeps_only_empty_files(self):
-        groups, _, _, _, _, _, skipped_max = fd.find_duplicates(
+        groups, _, _, _, _, _, skipped_max, _ = fd.find_duplicates(
             self.root, max_size=0)
         self.assertEqual(len(groups), 1)  # only the empty group E
         self.assertEqual(fd.wasted_bytes(groups[0]), 0)
@@ -719,7 +729,7 @@ class MaxSizeTests(unittest.TestCase):
     def test_min_and_max_form_a_size_window(self):
         # min 50 drops the empty group, max 500 drops group B;
         # only group A (100 bytes) remains.
-        groups, _, skipped_min, _, _, _, skipped_max = fd.find_duplicates(
+        groups, _, skipped_min, _, _, _, skipped_max, _ = fd.find_duplicates(
             self.root, min_size=50, max_size=500)
         self.assertEqual(len(groups), 1)
         self.assertEqual(fd.wasted_bytes(groups[0]), 200)
@@ -727,13 +737,13 @@ class MaxSizeTests(unittest.TestCase):
         self.assertEqual(skipped_max, 2)   # b1, b2
 
     def test_max_size_accepts_suffix_string(self):
-        groups, _, _, _, _, _, skipped_max = fd.find_duplicates(
+        groups, _, _, _, _, _, skipped_max, _ = fd.find_duplicates(
             self.root, max_size=fd.parse_size("1KB"))
         self.assertEqual(len(groups), 3)  # 1000-byte group B fits in 1KB
         self.assertEqual(skipped_max, 0)
 
     def test_skipped_above_max_in_reports(self):
-        groups, scanned, skipped, links, excluded, nonreg, skipped_max = (
+        groups, scanned, skipped, links, excluded, nonreg, skipped_max, _ = (
             fd.find_duplicates(self.root, max_size=500))
         text = fd.report_text(groups, scanned, self.root, skipped, links,
                               excluded, nonreg, skipped_max)
@@ -1485,15 +1495,15 @@ class CsvReportTests(unittest.TestCase):
     def test_csv_unwritable_path_is_exit_2(self):
         proc = self.run_cli("--csv", str(self.root / "nope" / "r.csv"))
         self.assertEqual(proc.returncode, 2)
-        self.assertIn("cannot write CSV report", proc.stderr)
+        self.assertIn("cannot be written", proc.stderr)
 
-    def test_version_is_1_11_0(self):
-        self.assertEqual(fd.__version__, "1.11.0")
+    def test_version_is_1_13_0(self):
+        self.assertEqual(fd.__version__, "1.13.0")
         proc = subprocess.run(
             [sys.executable, str(SCRIPT), "--version"],
             capture_output=True, text=True)
         self.assertEqual(proc.returncode, 0)
-        self.assertIn("1.11.0", proc.stdout)
+        self.assertIn("1.13.0", proc.stdout)
 
 
 class DeleteRequiresKeepTests(unittest.TestCase):
@@ -1738,6 +1748,375 @@ class CsvCollisionTests(unittest.TestCase):
             fd.csv_path_collision(self.root / "report.csv", groups))
         hit = fd.csv_path_collision(self.root / "b2.bin", groups)
         self.assertEqual(hit, self.root / "b2.bin")
+
+
+
+class TimeFilterTests(unittest.TestCase):
+    """--newer-than / --older-than (v1.12.0): mtime window filter.
+
+    Fixture: old pair (mtime 2020), mid pair (2023), new pair (now),
+    all same content within each pair, distinct across pairs.
+    """
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.now = time.time()
+        for name, content, mtime in (
+                ("old1.txt", b"O" * 10, self._ts(2020, 6, 15)),
+                ("old2.txt", b"O" * 10, self._ts(2020, 6, 15)),
+                ("mid1.txt", b"M" * 10, self._ts(2023, 6, 15)),
+                ("mid2.txt", b"M" * 10, self._ts(2023, 6, 15)),
+                ("new1.txt", b"N" * 10, self.now),
+                ("new2.txt", b"N" * 10, self.now)):
+            path = self.root / name
+            path.write_bytes(content)
+            os.utime(path, (mtime, mtime))
+
+    @staticmethod
+    def _ts(year, month, day):
+        return datetime(year, month, day, 12, 0,
+                        tzinfo=timezone.utc).timestamp()
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def run_cli(self, *args):
+        return subprocess.run(
+            [sys.executable, str(SCRIPT), str(self.root), *args],
+            capture_output=True, text=True)
+
+    def group_names(self, groups):
+        return sorted(sorted(p.name for p in g) for g in groups)
+
+    def test_parse_duration_forms(self):
+        now = datetime(2026, 1, 15, 12, 0, tzinfo=timezone.utc)
+        for text, delta in (("30s", timedelta(seconds=30)),
+                            ("15m", timedelta(minutes=15)),
+                            ("24h", timedelta(hours=24)),
+                            ("7d", timedelta(days=7)),
+                            ("2w", timedelta(weeks=2)),
+                            ("1.5d", timedelta(days=1.5)),
+                            ("7D", timedelta(days=7))):
+            self.assertEqual(fd.parse_time_filter(text, now=now),
+                             (now - delta).timestamp(), text)
+
+    def test_parse_date_and_datetime_forms(self):
+        # Date = local midnight at the start of that day.
+        expected = datetime(2024, 3, 1).astimezone().timestamp()
+        self.assertEqual(fd.parse_time_filter("2024-03-01"), expected)
+        expected = datetime(2024, 3, 1, 12, 30).astimezone().timestamp()
+        self.assertEqual(fd.parse_time_filter("2024-03-01T12:30"), expected)
+        self.assertEqual(fd.parse_time_filter("2024-03-01 12:30:00"),
+                         expected)
+        # Explicit offset / Z are honoured as written.
+        expected = datetime(2024, 3, 1, 12, 30,
+                            tzinfo=timezone(timedelta(hours=7))).timestamp()
+        self.assertEqual(
+            fd.parse_time_filter("2024-03-01T12:30+07:00"), expected)
+        expected = datetime(2024, 3, 1, 12, 30,
+                            tzinfo=timezone.utc).timestamp()
+        self.assertEqual(fd.parse_time_filter("2024-03-01T12:30Z"), expected)
+
+    def test_parse_invalid_forms_are_usage_errors(self):
+        import argparse
+        for bad in ("", "yesterday", "7", "7y", "1month", "-7d",
+                    "2024-02-30", "2024-13-01", "2024/03/01",
+                    "03-01-2024", "2024-03-01T25:00", "d7", "7 d ago"):
+            with self.assertRaises(argparse.ArgumentTypeError, msg=bad):
+                fd.parse_time_filter(bad)
+
+    def test_api_newer_than_and_older_than(self):
+        groups, *_, skipped_time = fd.find_duplicates(
+            self.root, newer_than=self._ts(2022, 1, 1))
+        self.assertEqual(self.group_names(groups),
+                         [["mid1.txt", "mid2.txt"],
+                          ["new1.txt", "new2.txt"]])
+        self.assertEqual(skipped_time, 2)
+        groups, *_, skipped_time = fd.find_duplicates(
+            self.root, older_than=self._ts(2022, 1, 1))
+        self.assertEqual(self.group_names(groups),
+                         [["old1.txt", "old2.txt"]])
+        self.assertEqual(skipped_time, 4)
+
+    def test_api_window_and_boundary_is_outside(self):
+        groups, *_, skipped_time = fd.find_duplicates(
+            self.root, newer_than=self._ts(2022, 1, 1),
+            older_than=self._ts(2024, 1, 1))
+        self.assertEqual(self.group_names(groups),
+                         [["mid1.txt", "mid2.txt"]])
+        self.assertEqual(skipped_time, 4)
+        # Exactly at the cutoff = outside, both directions.
+        exact = self._ts(2023, 6, 15)
+        groups, *_ = fd.find_duplicates(self.root, newer_than=exact)
+        self.assertNotIn(["mid1.txt", "mid2.txt"],
+                         self.group_names(groups))
+        groups, *_ = fd.find_duplicates(self.root, older_than=exact)
+        self.assertNotIn(["mid1.txt", "mid2.txt"],
+                         self.group_names(groups))
+
+    def test_api_empty_window_raises(self):
+        with self.assertRaises(ValueError):
+            fd.find_duplicates(self.root, newer_than=self._ts(2024, 1, 1),
+                               older_than=self._ts(2022, 1, 1))
+        with self.assertRaises(ValueError):
+            fd.find_duplicates(self.root, newer_than=1000.0,
+                               older_than=1000.0)
+
+    def test_cli_newer_than_duration_and_older_than_date(self):
+        proc = self.run_cli("--newer-than", "7d")
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("new1.txt", proc.stdout)
+        self.assertNotIn("old1.txt", proc.stdout)
+        self.assertIn("Skipped 4 file(s) outside the "
+                      "--newer-than/--older-than time window.",
+                      proc.stdout)
+        proc = self.run_cli("--older-than", "2022-01-01")
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("old1.txt", proc.stdout)
+        self.assertNotIn("new1.txt", proc.stdout)
+
+    def test_cli_window_json_fields(self):
+        proc = self.run_cli("--newer-than", "2022-01-01",
+                            "--older-than", "2024-01-01", "--json")
+        self.assertEqual(proc.returncode, 1)
+        payload = json.loads(proc.stdout)
+        self.assertEqual(payload["skipped_outside_time_window"], 4)
+        self.assertTrue(payload["newer_than"].startswith("2022-01-01"))
+        self.assertTrue(payload["older_than"].startswith("2024-01-01"))
+        self.assertEqual(len(payload["groups"]), 1)
+
+    def test_cli_invalid_and_empty_window_delete_nothing(self):
+        for args in (("--newer-than", "banana"),
+                     ("--older-than", "2024-02-30"),
+                     ("--newer-than", "2025-01-01",
+                      "--older-than", "2024-01-01"),
+                     ("--newer-than", "7d", "--older-than", "30d")):
+            proc = self.run_cli(*args, "--delete", "--keep", "first")
+            self.assertEqual(proc.returncode, 2, args)
+            self.assertNotIn("Traceback", proc.stderr)
+            for name in ("old1.txt", "old2.txt", "mid1.txt", "mid2.txt",
+                         "new1.txt", "new2.txt"):
+                self.assertTrue((self.root / name).exists(), name)
+
+    def test_delete_only_touches_window(self):
+        proc = self.run_cli("--older-than", "2022-01-01",
+                            "--delete", "--keep", "first")
+        self.assertEqual(proc.returncode, 0)
+        self.assertIn("Deleted 1 duplicate file(s)", proc.stdout)
+        self.assertTrue((self.root / "old1.txt").exists())
+        self.assertFalse((self.root / "old2.txt").exists())
+        for name in ("mid1.txt", "mid2.txt", "new1.txt", "new2.txt"):
+            self.assertTrue((self.root / name).exists(), name)
+
+
+class CsvPreflightTests(unittest.TestCase):
+    """Regression (v1.12.0 fix): an unwritable --csv path (missing
+    parent directory, directory as target) used to be discovered
+    only after --delete had already removed the duplicates — exit 2
+    with "cannot write CSV report" over a deletion already done.
+    Now it is refused before anything is scanned or deleted."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        build_fixture(self.root)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def run_cli(self, *args):
+        return subprocess.run(
+            [sys.executable, str(SCRIPT), str(self.root), *args],
+            capture_output=True, text=True)
+
+    def assert_all_intact(self):
+        for name in ("a1.txt", "a2.txt", "a3.txt", "b1.bin", "b2.bin",
+                     "e1.txt", "e2.txt"):
+            self.assertTrue((self.root / name).exists(), name)
+
+    def test_csv_missing_parent_delete_refused_nothing_deleted(self):
+        proc = self.run_cli("--delete", "--keep", "first", "--csv",
+                            str(self.root / "nope" / "report.csv"))
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("does not exist", proc.stderr)
+        self.assert_all_intact()
+
+    def test_csv_directory_target_delete_refused(self):
+        proc = self.run_cli("--delete", "--keep", "first", "--csv",
+                            str(self.root))
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("is a directory", proc.stderr)
+        self.assert_all_intact()
+
+    def test_csv_missing_parent_report_mode_refused(self):
+        proc = self.run_cli("--csv", str(self.root / "nope" / "r.csv"))
+        self.assertEqual(proc.returncode, 2)
+        self.assert_all_intact()
+
+    def test_csv_path_problem_helper(self):
+        self.assertIsNone(fd.csv_path_problem(self.root / "report.csv"))
+        self.assertIsNotNone(
+            fd.csv_path_problem(self.root / "nope" / "report.csv"))
+        self.assertIsNotNone(fd.csv_path_problem(self.root))
+
+
+class SameNameTests(unittest.TestCase):
+    """--same-name (v1.13.0): group only files with the exact same
+    basename (case-sensitive) AND same size/hash. Identical content
+    under a different name is never grouped, reported, or deleted."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        # Same name + same content in two folders: a group.
+        (self.root / "a").mkdir()
+        (self.root / "b").mkdir()
+        (self.root / "a" / "photo.jpg").write_bytes(b"P" * 100)
+        (self.root / "b" / "photo.jpg").write_bytes(b"P" * 100)
+        # Same content, different name: not a group under --same-name.
+        (self.root / "photo (1).jpg").write_bytes(b"P" * 100)
+        # Same name, different content (same size): not a group.
+        (self.root / "c").mkdir()
+        (self.root / "c" / "photo.jpg").write_bytes(b"Q" * 100)
+        # Case differs: different name, never grouped with photo.jpg.
+        (self.root / "d").mkdir()
+        (self.root / "d" / "Photo.jpg").write_bytes(b"P" * 100)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def run_cli(self, *args):
+        return subprocess.run(
+            [sys.executable, str(SCRIPT), str(self.root), *args],
+            capture_output=True, text=True)
+
+    def test_api_same_name_groups_only_exact_basename(self):
+        groups, *_ = fd.find_duplicates(self.root, same_name=True)
+        self.assertEqual(len(groups), 1)
+        self.assertEqual(
+            {str(p.relative_to(self.root)) for p in groups[0]},
+            {"a/photo.jpg", "b/photo.jpg"})
+        # Without the flag all five P-content files group together
+        # (a/, b/, photo (1).jpg, d/Photo.jpg = 4) — sanity check.
+        groups, *_ = fd.find_duplicates(self.root)
+        self.assertEqual(len(groups), 1)
+        self.assertEqual(len(groups[0]), 4)
+
+    def test_cli_text_and_json_same_name(self):
+        proc = self.run_cli("--same-name")
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("Only same-name duplicates are shown", proc.stdout)
+        self.assertIn("a/photo.jpg", proc.stdout)
+        self.assertNotIn("photo (1).jpg", proc.stdout)
+        self.assertNotIn("Photo.jpg", proc.stdout)
+        proc = self.run_cli("--same-name", "--json")
+        self.assertEqual(proc.returncode, 1)
+        payload = json.loads(proc.stdout)
+        self.assertTrue(payload["same_name"])
+        self.assertEqual(len(payload["groups"]), 1)
+        self.assertEqual(payload["groups"][0]["count"], 2)
+
+    def test_same_name_composes_with_filters_and_csv(self):
+        csv_path = self.root / "report.csv"
+        proc = self.run_cli(
+            "--same-name", "--min-size", "50", "--max-size", "200",
+            "--hash-algo", "md5", "--min-count", "2",
+            "--exclude", "c/*", "--newer-than", "1d",
+            "--csv", str(csv_path))
+        self.assertEqual(proc.returncode, 1, proc.stderr)
+        with csv_path.open(newline="") as fh:
+            rows = list(csv.DictReader(fh))
+        self.assertEqual(len(rows), 2)
+        self.assertTrue(all(r["path"].endswith("photo.jpg") for r in rows))
+        self.assertEqual({r["status"] for r in rows},
+                         {"kept", "duplicate"})
+        # min-count 3: the pair no longer qualifies.
+        proc = self.run_cli("--same-name", "--min-count", "3")
+        self.assertEqual(proc.returncode, 0)
+        self.assertIn("No duplicate files found.", proc.stdout)
+        # Excluding one member dissolves the group.
+        proc = self.run_cli("--same-name", "--exclude", "b/*")
+        self.assertEqual(proc.returncode, 0)
+
+    def test_same_name_delete_keeps_one_per_group(self):
+        proc = self.run_cli("--same-name", "--delete", "--keep", "first")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("Deleted 1 duplicate file(s)", proc.stdout)
+        # Keeper survives; differently-named identical files untouched.
+        self.assertTrue((self.root / "a" / "photo.jpg").exists())
+        self.assertFalse((self.root / "b" / "photo.jpg").exists())
+        self.assertTrue((self.root / "photo (1).jpg").exists())
+        self.assertTrue((self.root / "c" / "photo.jpg").exists())
+        self.assertTrue((self.root / "d" / "Photo.jpg").exists())
+
+    def test_same_name_delete_keep_newest_keeps_newest(self):
+        older = self.root / "a" / "photo.jpg"
+        newer = self.root / "b" / "photo.jpg"
+        now = time.time()
+        os.utime(older, (now - 1000, now - 1000))
+        os.utime(newer, (now, now))
+        proc = self.run_cli(
+            "--same-name", "--delete", "--keep", "newest", "--json")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        payload = json.loads(proc.stdout)
+        self.assertTrue(payload["same_name"])
+        self.assertEqual(payload["kept_files"], [str(newer)])
+        self.assertTrue(newer.exists())
+        self.assertFalse(older.exists())
+        # No group lost every copy.
+        self.assertTrue((self.root / "photo (1).jpg").exists())
+
+
+class KeeperReplacedTests(unittest.TestCase):
+    """Regression (v1.13.0 fix): a group member replaced by a
+    directory (or symlink) between scan and delete used to be
+    chosen as keeper — it exists, so the exists() check passed —
+    and remove_extras then deleted every real remaining copy,
+    leaving no surviving file. Only a regular non-symlink file can
+    be the keeper now."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        (self.root / "a.txt").write_bytes(b"same-content")
+        (self.root / "b.txt").write_bytes(b"same-content")
+        self.groups, *_ = fd.find_duplicates(self.root)
+        self.assertEqual(len(self.groups), 1)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_keeper_replaced_by_directory(self):
+        a = self.root / "a.txt"
+        a.unlink()
+        a.mkdir()
+        self.assertEqual(
+            fd.choose_keeper(self.groups[0], "first"),
+            self.root / "b.txt")
+        with contextlib.redirect_stderr(io.StringIO()):
+            removed, _freed, _trashed = fd.remove_extras(
+                self.groups, "first")
+        self.assertEqual(removed, 0)
+        self.assertTrue((self.root / "b.txt").exists())
+        self.assertTrue(a.is_dir())
+
+    def test_keeper_replaced_by_symlink_newest(self):
+        a = self.root / "a.txt"
+        a.unlink()
+        os.symlink(self.root / "b.txt", a)
+        # Even with the newest mtime, the symlink is not a keeper.
+        now = time.time() + 1000
+        os.utime(a, (now, now), follow_symlinks=False)
+        self.assertEqual(
+            fd.choose_keeper(self.groups[0], "newest"),
+            self.root / "b.txt")
+        removed, _freed, _trashed = fd.remove_extras(
+            self.groups, "newest")
+        # The symlink extra is unlinked; the real copy survives.
+        self.assertEqual(removed, 1)
+        self.assertTrue((self.root / "b.txt").exists())
+        self.assertFalse(a.is_symlink())
 
 
 if __name__ == "__main__":

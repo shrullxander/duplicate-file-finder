@@ -103,6 +103,40 @@ below-`N` groups completely untouched — so `--min-count 3 --delete
 If no group reaches `N`, the run reports no duplicates (exit 0). An
 `N` below 2 is a usage error (exit 2).
 
+Only scan files from a certain time window with `--newer-than` /
+`--older-than` (modification time):
+
+```bash
+# Duplicates among files modified within the last 7 days
+python find_duplicates.py ~/Downloads --newer-than 7d
+
+# Duplicates among files untouched since before 2024
+python find_duplicates.py ~/Downloads --older-than 2024-01-01
+
+# A window: modified during 2024
+python find_duplicates.py ~/Downloads --newer-than 2024-01-01 --older-than 2025-01-01
+```
+
+The cutoff `WHEN` is a date (`2024-03-01`, local midnight at the
+start of that day), a date-time (`2024-03-01T12:30`, optionally with
+seconds and a `+07:00`/`Z` offset; naive means local time), or a
+duration ago — a number plus `s`/`m`/`h`/`d`/`w` (seconds, minutes,
+hours, days, weeks; `m` is minutes, decimals work, e.g. `1.5d`).
+`--newer-than 7d` scans only files modified within the last 7 days;
+`--older-than 7d` only files modified more than 7 days ago. Files
+outside the window are skipped entirely — never grouped, reported,
+or deleted — and counted in the report (`Skipped N file(s) outside
+the --newer-than/--older-than time window.`, JSON:
+`skipped_outside_time_window`, plus the cutoffs as `newer_than` /
+`older_than`). A file exactly at a cutoff is outside the window.
+Both flags together must form a non-empty window
+(`--newer-than` before `--older-than`); an empty window or an
+unparseable cutoff (`yesterday`, `7y`, `2024-02-30`) is a usage
+error (exit 2) before anything is scanned or deleted. The filter
+composes with `--min-size`/`--max-size`, `--exclude`, `--min-count`,
+`--csv`, and `--delete` (which then only ever touches files inside
+the window).
+
 Pick a different content hash when SHA-256 is slower than you need:
 
 ```bash
@@ -115,6 +149,32 @@ are grouped by size first — a false duplicate would need two different
 files with the same size *and* the same digest. The `--json` report
 names the algorithm used (`"hash_algo": "md5"`), so a report always
 says how its groups were established.
+
+### Only same-name duplicates (`--same-name`)
+
+By default any two files with identical content are duplicates, whatever
+they are called. `--same-name` narrows that: files are grouped only when
+they have the **same basename and** the same size **and** the same
+content hash. Identical content under a different name (`photo.jpg` vs
+`photo (1).jpg`) is not grouped, reported, or deleted — handy when the
+renamed copies are intentional and only true same-name collisions
+(e.g. `backup/photo.jpg` vs `photo.jpg`) count.
+
+```bash
+python find_duplicates.py ~/Downloads --same-name
+python find_duplicates.py ~/Downloads --same-name --delete --keep newest
+```
+
+The basename match is **exact and case-sensitive**: `Photo.jpg` and
+`photo.jpg` are different names and are never grouped together, because
+on a case-sensitive filesystem they are different files and guessing
+they were "the same name" could delete a copy you meant to keep
+distinct. `--same-name` composes with `--exclude`,
+`--min-size`/`--max-size`, `--hash-algo`, `--min-count`,
+`--newer-than`/`--older-than`, `--csv` and `--json` (the JSON report
+carries `"same_name": true`), and with `--delete` exactly like any
+other grouping: one keeper per group survives under the `--keep`
+policy, so no group ever loses every copy.
 
 ### CSV export with `--csv`
 
@@ -147,7 +207,11 @@ group_id,path,size_bytes,hash,status
   file could not be removed and is still there) or `gone` (it had
   already vanished before the run).
 - With no duplicates the CSV still written, with just the header row.
-  An unwritable `--csv` path is an error (exit 2).
+  An unwritable `--csv` path (missing parent directory, a directory
+  as the target, a read-only location) is refused with exit 2
+  *before* the scan and any `--delete` run — the report is written
+  after deletion, so discovering the problem then would report an
+  error over a deletion that already happened.
 - A `--csv` path that *is* one of the duplicate files (including via
   a symlink or hard link to one) is refused with exit 2 before
   anything is deleted or written: writing the report there would

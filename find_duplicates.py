@@ -18,15 +18,46 @@ Usage:
     python find_duplicates.py PATH --hash-algo md5
     python find_duplicates.py PATH --csv report.csv
     python find_duplicates.py PATH --min-count 3
+    python find_duplicates.py PATH --newer-than 7d
+    python find_duplicates.py PATH --older-than 2024-01-01
+    python find_duplicates.py PATH --newer-than 2024-01-01 --older-than 2025-01-01
+    python find_duplicates.py PATH --same-name
 
 SIZE accepts plain bytes (1024) or a suffix: B, KB, MB, GB, TB
 (e.g. 1KB = 1024 bytes, 2.5MB = 2621440 bytes).
+
+--newer-than / --older-than filter by modification time: only files
+modified after (resp. before) the cutoff are scanned at all — the
+rest are never grouped, reported, or deleted, and are counted as
+skipped outside the time window. A cutoff is a date (2024-03-01,
+local midnight at the start of that day), a date-time
+(2024-03-01T12:30 or 2024-03-01T12:30:00, local time; an offset
+like +07:00 or Z may follow), or a duration ago (30s, 15m, 24h, 7d,
+2w — m is minutes): --newer-than 7d means "modified within the last
+7 days", --older-than 7d means "modified more than 7 days ago".
+Both flags together select a window; a file exactly at a cutoff is
+outside it. An empty window (--newer-than at or after --older-than)
+is a usage error.
 
 The report is a size report: for every duplicate group it shows the size
 of each copy, the group's total size (copies x size) and the bytes wasted
 (copies - 1) x size, plus a Size report summary at the end with the total
 wasted bytes across all groups. Pass --human-readable (-H) to show sizes
 as KiB / MiB / GiB instead of raw byte counts.
+
+--same-name narrows what counts as a duplicate: files are grouped
+only when they have the same basename AND the same size AND the same
+content hash. Identical content under different names (photo.jpg vs
+photo (1).jpg) is not grouped, reported, or deleted. The basename
+match is exact and case-sensitive — Photo.jpg and photo.jpg are
+different names and are never grouped together — because on a
+case-sensitive filesystem they are different files, and guessing
+they were "the same name" could delete a copy the user meant to
+keep distinct. It composes with --exclude, --min-size/--max-size,
+--hash-algo, --min-count, --newer-than/--older-than, --csv and
+--json (the JSON report carries "same_name": true), and with
+--delete exactly like any other grouping: one keeper per group
+survives under the --keep policy, so no group ever loses every copy.
 
 Content is compared with SHA-256 by default (--hash-algo). The other
 choices (md5, sha1, blake2b) trade strength for speed on very large
@@ -49,11 +80,12 @@ import hashlib
 import json
 import math
 import os
+import re
 import shutil
 import stat
 import sys
 from collections import defaultdict
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 try:
@@ -61,7 +93,7 @@ try:
 except ImportError:  # optional dependency; fallback below handles it
     send2trash = None
 
-__version__ = "1.11.0"
+__version__ = "1.13.0"
 
 CHUNK_SIZE = 1024 * 1024  # 1 MiB read chunks
 
@@ -118,6 +150,82 @@ def parse_size(value) -> int:
         raise argparse.ArgumentTypeError(
             f"invalid size: {value!r} (too large)")
     return int(result)
+
+
+_DURATION_RE = re.compile(r"^(\d+(?:\.\d+)?)\s*([smhdw])$", re.IGNORECASE)
+_DURATION_SECONDS = {"s": 1, "m": 60, "h": 3600, "d": 86400, "w": 604800}
+_DATETIME_RE = re.compile(
+    r"^\d{4}-\d{2}-\d{2}"
+    r"(?:[T ]\d{2}:\d{2}(?::\d{2})?)?"
+    r"(?:Z|[+-]\d{2}:\d{2})?$")
+_TIME_FILTER_HELP = (
+    "expected a date (2024-03-01), a date-time (2024-03-01T12:30, "
+    "optionally with seconds and a +07:00/Z offset), or a duration "
+    "ago (30s, 15m, 24h, 7d, 2w; m = minutes)")
+
+
+def parse_time_filter(value, now: datetime | None = None) -> float:
+    """Parse a --newer-than / --older-than value into a Unix timestamp.
+
+    Three forms (see the module docstring): a date ``YYYY-MM-DD``
+    (local midnight at the start of that day), a date-time
+    ``YYYY-MM-DDTHH:MM[:SS]`` in local time (a space may replace the
+    ``T``; an offset ``+07:00`` or ``Z`` may follow), or a duration
+    ago — a number plus ``s``/``m``/``h``/``d``/``w`` (seconds,
+    minutes, hours, days, weeks), subtracted from ``now`` (the
+    current time when not given; injectable for tests).
+
+    Raises argparse.ArgumentTypeError for anything else — a bad
+    calendar date (2024-02-30), a negative or unit-less duration, an
+    unknown unit (7y, 1month), free text — so argparse reports a
+    clean usage error (exit 2) instead of a traceback or, worse, a
+    silently wrong cutoff. Used as the `type` for both flags.
+    """
+    text = str(value).strip()
+    match = _DURATION_RE.match(text)
+    if match is not None:
+        amount = float(match.group(1))
+        seconds = amount * _DURATION_SECONDS[match.group(2).lower()]
+        if not math.isfinite(seconds) or seconds > 10000 * 366 * 86400:
+            raise argparse.ArgumentTypeError(
+                f"invalid time filter: {value!r} (duration too large)")
+        base = now if now is not None else datetime.now(timezone.utc)
+        try:
+            return (base - timedelta(seconds=seconds)).timestamp()
+        except (OverflowError, OSError, ValueError):
+            raise argparse.ArgumentTypeError(
+                f"invalid time filter: {value!r} (duration too large)"
+            ) from None
+    if _DATETIME_RE.match(text):
+        iso = text.replace(" ", "T", 1)
+        if iso.endswith("Z"):
+            iso = iso[:-1] + "+00:00"
+        try:
+            parsed = datetime.fromisoformat(iso)
+        except ValueError:
+            raise argparse.ArgumentTypeError(
+                f"invalid time filter: {value!r} "
+                f"(not a real calendar date/time)") from None
+        if parsed.tzinfo is None:
+            # Naive = local time, like every other timestamp this
+            # tool shows. astimezone() attaches the local zone.
+            parsed = parsed.astimezone()
+        try:
+            return parsed.timestamp()
+        except (OverflowError, OSError, ValueError):
+            raise argparse.ArgumentTypeError(
+                f"invalid time filter: {value!r} (out of range)"
+            ) from None
+    raise argparse.ArgumentTypeError(
+        f"invalid time filter: {value!r} ({_TIME_FILTER_HELP})")
+
+
+def format_time_filter(timestamp: float | None) -> str | None:
+    """A cutoff timestamp as local ISO text, for reports (None stays)."""
+    if timestamp is None:
+        return None
+    return datetime.fromtimestamp(timestamp).astimezone().isoformat(
+        timespec="seconds")
 
 
 def _walk_error(exc: OSError) -> None:
@@ -230,7 +338,10 @@ def _is_excluded(rel: Path, patterns: list[str]) -> bool:
 
 def find_duplicates(root: Path, min_size: int = 0, max_size: int | None = None,
                     exclude=None, progress: bool = False,
-                    hash_algo: str = "sha256", min_count: int = 2):
+                    hash_algo: str = "sha256", min_count: int = 2,
+                    newer_than: float | None = None,
+                    older_than: float | None = None,
+                    same_name: bool = False):
     """Return a list of duplicate groups.
 
     Each group is a list of Path objects with identical content, sorted by
@@ -258,8 +369,24 @@ def find_duplicates(root: Path, min_size: int = 0, max_size: int | None = None,
     large scan shows it is still working instead of sitting silent.
     Progress never goes to stdout, so `--json` output stays parseable.
 
+    `newer_than` / `older_than` are Unix-timestamp cutoffs on the
+    modification time (see parse_time_filter for the CLI forms):
+    only files with mtime strictly after `newer_than` and strictly
+    before `older_than` are scanned; the rest are counted as
+    skipped outside the time window and never grouped, reported, or
+    deleted. Both together select a window, which must not be empty
+    (newer_than < older_than) — an empty window raises ValueError
+    instead of silently matching nothing.
+
+    With `same_name=True` (--same-name) a group additionally requires
+    an identical basename, matched exactly and case-sensitively:
+    same size and same hash under a different name is not a
+    duplicate for this run and is never grouped, reported, or
+    deleted.
+
     Returns (groups, scanned, skipped_below_min, skipped_hardlinks,
-    skipped_excluded, skipped_non_regular, skipped_above_max).
+    skipped_excluded, skipped_non_regular, skipped_above_max,
+    skipped_outside_time_window).
     Files larger than `max_size` (when given) are skipped the same way
     files smaller than `min_size` are, and counted separately.
     Hard links to an already-seen inode are skipped, not reported: two
@@ -271,6 +398,11 @@ def find_duplicates(root: Path, min_size: int = 0, max_size: int | None = None,
     """
     if min_count < 2:
         raise ValueError(f"min_count must be >= 2, got {min_count!r}")
+    if (newer_than is not None and older_than is not None
+            and newer_than >= older_than):
+        raise ValueError(
+            "empty time window: --newer-than must be before "
+            "--older-than")
     if not root.exists():
         raise FileNotFoundError(f"path does not exist: {root}")
     if not root.is_dir():
@@ -290,7 +422,10 @@ def find_duplicates(root: Path, min_size: int = 0, max_size: int | None = None,
 
     # Pass 1: group by size. Files whose size is unique cannot have a
     # duplicate, so they are never hashed.
-    by_size: dict[int, list[Path]] = defaultdict(list)
+    # With --same-name the pre-filter bucket is (size, basename), so
+    # same-content files under different names are never even hashed
+    # together, and the min_count pruning below stays exact.
+    by_size: dict[tuple[int, str], list[Path]] = defaultdict(list)
     seen_inodes: set[tuple[int, int]] = set()
     scanned = 0
     skipped_below_min = 0
@@ -298,6 +433,7 @@ def find_duplicates(root: Path, min_size: int = 0, max_size: int | None = None,
     skipped_excluded = 0
     skipped_non_regular = 0
     skipped_above_max = 0
+    skipped_outside_time_window = 0
     for path in iter_files(root):
         if exclude_patterns:
             try:
@@ -320,6 +456,14 @@ def find_duplicates(root: Path, min_size: int = 0, max_size: int | None = None,
             print(f"warning: skipping non-regular file {path}",
                   file=sys.stderr)
             continue
+        if ((newer_than is not None and st.st_mtime <= newer_than)
+                or (older_than is not None
+                    and st.st_mtime >= older_than)):
+            # Outside the --newer-than/--older-than window (a file
+            # exactly at a cutoff is outside): never grouped,
+            # reported, or deleted, exactly like the size filters.
+            skipped_outside_time_window += 1
+            continue
         # Same (device, inode) seen before = a hard link to a file already
         # counted. It is the same data, not a second copy.
         inode_key = (st.st_dev, st.st_ino)
@@ -334,12 +478,12 @@ def find_duplicates(root: Path, min_size: int = 0, max_size: int | None = None,
         if max_size is not None and size > max_size:
             skipped_above_max += 1
             continue
-        by_size[size].append(path)
+        by_size[(size, path.name if same_name else "")].append(path)
 
     # Pass 2: hash only the size-collision candidates.
-    by_hash: dict[tuple[int, str], list[Path]] = defaultdict(list)
+    by_hash: dict[tuple[int, str, str], list[Path]] = defaultdict(list)
     hashed = 0
-    for size, paths in by_size.items():
+    for (size, name), paths in by_size.items():
         # A size bucket smaller than min_count can never yield a
         # group of min_count copies, so don't hash it at all.
         if len(paths) < min_count:
@@ -352,7 +496,7 @@ def find_duplicates(root: Path, min_size: int = 0, max_size: int | None = None,
             if progress and hashed % 50 == 0:
                 print(f"progress: hashed {hashed} files...",
                       file=sys.stderr)
-            by_hash[(size, digest)].append(path)
+            by_hash[(size, digest, name)].append(path)
 
     # Groups are ordered by wasted bytes, largest first. The size is
     # already known — it is the first half of the by_hash key — so sort
@@ -362,14 +506,15 @@ def find_duplicates(root: Path, min_size: int = 0, max_size: int | None = None,
     # group for no reason).
     sized_groups = [
         (size, sorted(paths))
-        for (size, _digest), paths in by_hash.items()
+        for (size, _digest, _name), paths in by_hash.items()
         if len(paths) >= min_count
     ]
     sized_groups.sort(
         key=lambda item: item[0] * (len(item[1]) - 1), reverse=True)
     groups = [paths for _size, paths in sized_groups]
     return (groups, scanned, skipped_below_min, skipped_hardlinks,
-            skipped_excluded, skipped_non_regular, skipped_above_max)
+            skipped_excluded, skipped_non_regular, skipped_above_max,
+            skipped_outside_time_window)
 
 
 def choose_keeper(group: list[Path], keep: str) -> Path:
@@ -377,7 +522,12 @@ def choose_keeper(group: list[Path], keep: str) -> Path:
 
     Members that disappeared between the scan and the delete run
     (deleted by another process, or by an earlier --delete step) are
-    ignored instead of crashing the run: for 'newest'/'oldest' the
+    ignored instead of crashing the run. A member replaced by a
+    directory or a symlink counts as disappeared too: it exists, so
+    the old exists()-only check happily picked it as the keeper and
+    remove_extras then deleted every real remaining copy, leaving a
+    directory (or a link to somewhere else) as the group's only
+    "survivor". Only a regular, non-symlink file can be the keeper: for 'newest'/'oldest' the
     old code statted every member blindly, so one deleted copy made
     the whole run die with a FileNotFoundError traceback; and for
     'first' the old code returned group[0] even when it was gone, so
@@ -389,15 +539,20 @@ def choose_keeper(group: list[Path], keep: str) -> Path:
     if keep == "first":
         # Groups are sorted by path; the first surviving member wins.
         for path in group:
-            if path.exists():
+            if not path.is_symlink() and path.is_file():
                 return path
         return group[0]
     statted: list[tuple[Path, float]] = []
     for path in group:
+        if path.is_symlink():
+            continue  # replaced by a symlink; not a surviving copy
         try:
-            statted.append((path, path.stat().st_mtime))
+            st = path.stat()
         except OSError:
             continue  # member deleted mid-run; ignore it
+        if not stat.S_ISREG(st.st_mode):
+            continue  # replaced by a directory/FIFO/...; not a copy
+        statted.append((path, st.st_mtime))
     if not statted:
         return group[0]
     if keep == "newest":
@@ -688,7 +843,9 @@ def report_text(groups: list[list[Path]], scanned: int, root: Path,
                 skipped_above_max: int = 0,
                 human_readable: bool = False,
                 keep: str = "first",
-                min_count: int = 2) -> str:
+                min_count: int = 2,
+                skipped_outside_time_window: int = 0,
+                same_name: bool = False) -> str:
     """Human-readable report, including a per-group size report.
 
     Each group line shows the size of one copy, the group's total size
@@ -709,6 +866,9 @@ def report_text(groups: list[list[Path]], scanned: int, root: Path,
         lines.append(f"Skipped {skipped_below_min} file(s) below --min-size.")
     if skipped_above_max:
         lines.append(f"Skipped {skipped_above_max} file(s) above --max-size.")
+    if skipped_outside_time_window:
+        lines.append(f"Skipped {skipped_outside_time_window} file(s) "
+                     f"outside the --newer-than/--older-than time window.")
     if skipped_hardlinks:
         lines.append(f"Skipped {skipped_hardlinks} hard link(s) (same file "
                      f"as a path already scanned).")
@@ -721,6 +881,10 @@ def report_text(groups: list[list[Path]], scanned: int, root: Path,
     if min_count > 2:
         lines.append(f"Only groups with at least {min_count} copies "
                      f"are shown (--min-count {min_count}).")
+    if same_name:
+        lines.append("Only same-name duplicates are shown "
+                     "(--same-name: identical basename, exact and "
+                     "case-sensitive, plus identical content).")
     if not groups:
         lines.append("No duplicate files found.")
         return "\n".join(lines) + "\n"
@@ -763,7 +927,11 @@ def report_json(groups: list[list[Path]], scanned: int, root: Path,
                 skipped_above_max: int = 0,
                 hash_algo: str = "sha256",
                 keep: str = "first",
-                min_count: int = 2) -> str:
+                min_count: int = 2,
+                skipped_outside_time_window: int = 0,
+                newer_than: float | None = None,
+                older_than: float | None = None,
+                same_name: bool = False) -> str:
     json_groups = []
     for group in groups:
         keeper, reason = keeper_info(group, keep)
@@ -789,11 +957,15 @@ def report_json(groups: list[list[Path]], scanned: int, root: Path,
         "scanned": scanned,
         "hash_algo": hash_algo,
         "min_count": min_count,
+        "same_name": same_name,
         "skipped_below_min_size": skipped_below_min,
         "skipped_above_max_size": skipped_above_max,
         "skipped_hardlinks": skipped_hardlinks,
         "skipped_excluded": skipped_excluded,
         "skipped_non_regular": skipped_non_regular,
+        "skipped_outside_time_window": skipped_outside_time_window,
+        "newer_than": format_time_filter(newer_than),
+        "older_than": format_time_filter(older_than),
         "groups": json_groups,
         "total_wasted_bytes": sum(wasted_bytes(g) for g in groups),
         "total_wasted_bytes_human": format_bytes(
@@ -899,6 +1071,37 @@ def csv_path_collision(csv_path, groups: list[list[Path]]) -> Path | None:
     return None
 
 
+def csv_path_problem(csv_path) -> str | None:
+    """Why --csv *csv_path* cannot be written, or None if it can.
+
+    Checked BEFORE the scan and any --delete run. Writing the report
+    happens after deletion (the status column records what the run
+    did), so an unwritable --csv path — a missing parent directory,
+    a directory as the target, a read-only location — used to be
+    discovered only after the duplicates were already deleted: the
+    run exited 2 with "cannot write CSV report" over a deletion it
+    had already performed. This preflight refuses up front instead;
+    it cannot catch every race (permissions can still change), so
+    write_csv_report keeps its own error handling.
+    """
+    target = Path(csv_path)
+    if target.is_dir():
+        return f"--csv path {csv_path} is a directory"
+    parent = target.parent
+    if not parent.exists():
+        return (f"--csv path {csv_path} cannot be written: "
+                f"parent directory {parent} does not exist")
+    if not parent.is_dir():
+        return (f"--csv path {csv_path} cannot be written: "
+                f"{parent} is not a directory")
+    if target.exists() and not os.access(target, os.W_OK):
+        return f"--csv path {csv_path} is not writable"
+    if not os.access(parent, os.W_OK | os.X_OK):
+        return (f"--csv path {csv_path} cannot be written: "
+                f"directory {parent} is not writable")
+    return None
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Find duplicate files by content (SHA-256) and report "
@@ -927,6 +1130,45 @@ def build_parser() -> argparse.ArgumentParser:
              "--min-count 3 ignores mere pairs: they are absent from "
              "the text, --json and --csv reports, and a --delete run "
              "leaves them completely untouched.",
+    )
+    parser.add_argument(
+        "--same-name", action="store_true",
+        help="only group files that also share the exact same "
+             "basename (case-sensitive: Photo.jpg and photo.jpg are "
+             "different names), on top of the same size and content "
+             "hash. Identical content under different names is not "
+             "grouped, reported, or deleted. Composes with --exclude, "
+             "--min-size/--max-size, --hash-algo, --min-count, "
+             "--newer-than/--older-than, --csv, --json and --delete "
+             "(one keeper per group still survives under --keep).",
+    )
+    parser.add_argument(
+        "--newer-than", type=parse_time_filter, default=None,
+        metavar="WHEN",
+        help="only scan files modified after WHEN; older files are "
+             "skipped entirely (never grouped, reported, or deleted) "
+             "and counted as outside the time window. WHEN is a date "
+             "(2024-03-01, local midnight), a date-time "
+             "(2024-03-01T12:30, optionally with seconds and a "
+             "+07:00/Z offset), or a duration ago (30s, 15m, 24h, 7d, "
+             "2w; m = minutes) — so --newer-than 7d scans only files "
+             "modified within the last 7 days. A file exactly at the "
+             "cutoff is outside the window. Combines with "
+             "--older-than to select a window.",
+    )
+    parser.add_argument(
+        "--older-than", type=parse_time_filter, default=None,
+        metavar="WHEN",
+        help="only scan files modified before WHEN; newer files are "
+             "skipped entirely (never grouped, reported, or deleted) "
+             "and counted as outside the time window. Same WHEN "
+             "formats as --newer-than: a date (2024-03-01), a "
+             "date-time (2024-03-01T12:30), or a duration ago (30s, "
+             "15m, 24h, 7d, 2w; m = minutes) — so --older-than 7d "
+             "scans only files modified more than 7 days ago. A file "
+             "exactly at the cutoff is outside the window. Combines "
+             "with --newer-than; --newer-than must be before "
+             "--older-than or the window is empty (usage error).",
     )
     parser.add_argument(
         "--exclude", "-e", action="append", default=None,
@@ -1056,6 +1298,20 @@ def main(argv: list[str] | None = None) -> int:
         print("error: --max-size must be >= --min-size "
               f"({args.min_size} byte(s))", file=sys.stderr)
         return 2
+    if (args.newer_than is not None and args.older_than is not None
+            and args.newer_than >= args.older_than):
+        print("error: --newer-than must be before --older-than "
+              "(the time window would be empty)", file=sys.stderr)
+        return 2
+    if args.csv:
+        problem = csv_path_problem(args.csv)
+        if problem is not None:
+            # Refuse before scanning or deleting anything: the CSV
+            # is written after a --delete run, so discovering an
+            # unwritable path then would report an error over a
+            # deletion that already happened.
+            print(f"error: {problem}", file=sys.stderr)
+            return 2
     if args.trash and not args.delete:
         print("error: --trash requires --delete", file=sys.stderr)
         return 2
@@ -1104,10 +1360,13 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         (groups, scanned, skipped, skipped_links, skipped_excluded,
-         skipped_non_regular, skipped_above_max) = find_duplicates(
+         skipped_non_regular, skipped_above_max,
+         skipped_outside_time_window) = find_duplicates(
             args.path, args.min_size, max_size=args.max_size,
             exclude=args.exclude, progress=args.progress,
-            hash_algo=args.hash_algo, min_count=args.min_count)
+            hash_algo=args.hash_algo, min_count=args.min_count,
+            newer_than=args.newer_than, older_than=args.older_than,
+            same_name=args.same_name)
     except OSError as exc:
         # FileNotFoundError / NotADirectoryError from a bad path, and
         # PermissionError from an unreadable scan root (see the
@@ -1136,16 +1395,23 @@ def main(argv: list[str] | None = None) -> int:
 
     def report():
         if args.json:
-            return report_json(groups, scanned, args.path, skipped,
-                               skipped_links, skipped_excluded,
-                               skipped_non_regular, skipped_above_max,
-                               hash_algo=args.hash_algo, keep=keep,
-                               min_count=args.min_count)
-        return report_text(groups, scanned, args.path, skipped,
-                           skipped_links, skipped_excluded,
-                           skipped_non_regular, skipped_above_max,
-                           human_readable=args.human_readable, keep=keep,
-                           min_count=args.min_count)
+            return report_json(
+                groups, scanned, args.path, skipped,
+                skipped_links, skipped_excluded,
+                skipped_non_regular, skipped_above_max,
+                hash_algo=args.hash_algo, keep=keep,
+                min_count=args.min_count,
+                skipped_outside_time_window=skipped_outside_time_window,
+                newer_than=args.newer_than, older_than=args.older_than,
+                same_name=args.same_name)
+        return report_text(
+            groups, scanned, args.path, skipped,
+            skipped_links, skipped_excluded,
+            skipped_non_regular, skipped_above_max,
+            human_readable=args.human_readable, keep=keep,
+            min_count=args.min_count,
+            skipped_outside_time_window=skipped_outside_time_window,
+            same_name=args.same_name)
 
     if args.delete:
         if not groups:
@@ -1177,6 +1443,11 @@ def main(argv: list[str] | None = None) -> int:
                     "keep": keep,
                     "kept_policy": keep,
                     "min_count": args.min_count,
+                    "same_name": args.same_name,
+                    "newer_than": format_time_filter(args.newer_than),
+                    "older_than": format_time_filter(args.older_than),
+                    "skipped_outside_time_window":
+                        skipped_outside_time_window,
                     "kept_files": [str(k) for k, _ in keepers],
                     "destination": "trash" if args.trash else "permanent",
                     "files": [str(p) for p in extras],
@@ -1244,6 +1515,11 @@ def main(argv: list[str] | None = None) -> int:
                 "keep": keep,
                 "kept_policy": keep,
                 "min_count": args.min_count,
+                "same_name": args.same_name,
+                "newer_than": format_time_filter(args.newer_than),
+                "older_than": format_time_filter(args.older_than),
+                "skipped_outside_time_window":
+                    skipped_outside_time_window,
                 "kept_files": [str(k) for k, _ in keepers],
                 "destination": "trash" if args.trash else "permanent",
             }, indent=2))
