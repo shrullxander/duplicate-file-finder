@@ -176,6 +176,75 @@ carries `"same_name": true`), and with `--delete` exactly like any
 other grouping: one keeper per group survives under the `--keep`
 policy, so no group ever loses every copy.
 
+### Similar-name groups (`--similar-name`, report only)
+
+Copies often *look* like copies before you know whether the content
+matches: `photo.jpg`, `Photo (1).jpg`, `photo-copy.jpg`.
+`--similar-name` additionally reports groups of same-size files whose
+basenames normalize to the same name — lower-cased, separators
+(space, `-`, `_`, `.` in the stem) unified, and copy markers stripped
+(` (1)`, ` (copy)`, ` copy`, `-copy`, `Copy of `; the extension must
+still match, so `photo.jpg` never groups with `photo.png`). Each
+group is hashed and labelled `identical`, `different`, or `unknown`
+(a file could not be hashed):
+
+```bash
+python find_duplicates.py ~/Downloads --similar-name
+python find_duplicates.py ~/Downloads --similar-name --json
+```
+
+```
+Similar-name groups (report only — never deleted by --delete; only exact content duplicates above are):
+Similar group 1: 3 files, 100 byte(s) each, normalized name 'photo.jpg', content: different — NOT exact duplicates, these files are never auto-deleted
+  /home/user/Downloads/Photo (1).jpg
+  /home/user/Downloads/photo-copy.jpg
+  /home/user/Downloads/photo.jpg
+```
+
+**Safety rule: name similarity never makes a file deletable.**
+`--delete` only ever removes members of exact content-duplicate
+groups, so a similar-name file whose content differs from its
+namesakes always survives a delete run — the similar-name section is
+there so you can eyeball likely copies, not so the tool can guess.
+`--similar-name` cannot be combined with `--same-name` (the opposite
+name policy; usage error, exit 2). It composes with the scan filters
+(`--exclude`, `--min-size`/`--max-size`, `--min-count`,
+`--newer-than`/`--older-than`, `--hash-algo`), `--json` (top-level
+`"similar_name": true` plus `"similar_name_groups"` with
+`"report_only": true`), `--csv`, `--report-html`, and `--delete`
+(exact groups only). In report mode, similar-name groups alone still
+exit 1 (candidates found), even when there are no exact duplicates.
+
+### HTML report with `--report-html`
+
+Write a standalone HTML report as well — handy for sharing or
+eyeballing in a browser. The text or `--json` report still goes to
+stdout:
+
+```bash
+python find_duplicates.py ~/Downloads --report-html report.html
+python find_duplicates.py ~/Downloads --similar-name --report-html report.html
+```
+
+- One self-contained file: inline CSS only, **no external assets and
+  no JavaScript**, and every path is HTML-escaped — a file literally
+  named `<script>alert(1)&.txt` shows up as text, not markup.
+- Exact groups get a table each (path, size, hash, status) with the
+  keeper and why it was kept; statuses match `--csv` (`kept` /
+  `duplicate`, `would_delete` / `would_trash` with `--dry-run`,
+  `deleted` / `trashed` / `failed` / `gone` after a real `--delete`).
+  With `--similar-name`, a clearly labelled report-only section
+  follows. With no duplicates the report still written, saying so.
+- Same guards as `--csv`: an unwritable path (missing parent
+  directory, a directory as the target, a broken symlink into a
+  missing directory, a symlink loop) is refused with exit 2 *before*
+  the scan and any `--delete` run, and a path that *is* one of the
+  duplicate or similar-name files (including via symlink or hard
+  link) is refused instead of truncating that copy — worst case the
+  keeper, the only surviving copy after `--delete`.
+- Composes with `--json`, `--csv` (which must be a different file),
+  `--similar-name`, and `--delete`/`--dry-run`.
+
 ### CSV export with `--csv`
 
 Write the duplicate report as a CSV file as well, one row per duplicate
@@ -211,7 +280,9 @@ group_id,path,size_bytes,hash,status
   as the target, a read-only location) is refused with exit 2
   *before* the scan and any `--delete` run — the report is written
   after deletion, so discovering the problem then would report an
-  error over a deletion that already happened.
+  error over a deletion that already happened. The destination a
+  symlink points at is checked too, so a broken symlink into a
+  missing directory (or a symlink loop) is refused up front as well.
 - A `--csv` path that *is* one of the duplicate files (including via
   a symlink or hard link to one) is refused with exit 2 before
   anything is deleted or written: writing the report there would
@@ -388,14 +459,16 @@ Deleted 2 duplicate file(s), freed 200 byte(s) (kept: first). Removed 2 empty di
 | Code | Meaning |
 | ---- | ------- |
 | 0 | No duplicates found (or a `--delete` run completed) |
-| 1 | Duplicates found (report mode only) |
-| 2 | Usage / input error (missing path, not a directory, bad `--min-size` / `--max-size` / `--min-count`, `--csv` path overwriting a duplicate file) |
+| 1 | Duplicates found, or `--similar-name` groups found (report mode only) |
+| 2 | Usage / input error (missing path, not a directory, bad `--min-size` / `--max-size` / `--min-count`, `--csv` / `--report-html` path overwriting a scanned file, `--similar-name` with `--same-name`) |
 
 ## Honest limits
 
 - **Content only, not meaning.** Two files with identical bytes are
   duplicates; two photos that look the same but differ by one byte are not.
   There is no fuzzy, perceptual, or image-similarity matching.
+  `--similar-name` is name-only and report-only: it flags likely
+  copies for you to check, and never deletes anything by itself.
 - **Trash is the safe default for removal.** `--delete --trash` moves
   removed copies to the system trash instead of deleting them permanently
   (send2trash when installed, otherwise `~/.local/share/Trash`). Plain

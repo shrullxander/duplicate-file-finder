@@ -22,6 +22,8 @@ Usage:
     python find_duplicates.py PATH --older-than 2024-01-01
     python find_duplicates.py PATH --newer-than 2024-01-01 --older-than 2025-01-01
     python find_duplicates.py PATH --same-name
+    python find_duplicates.py PATH --similar-name
+    python find_duplicates.py PATH --report-html report.html
 
 SIZE accepts plain bytes (1024) or a suffix: B, KB, MB, GB, TB
 (e.g. 1KB = 1024 bytes, 2.5MB = 2621440 bytes).
@@ -59,6 +61,31 @@ keep distinct. It composes with --exclude, --min-size/--max-size,
 --delete exactly like any other grouping: one keeper per group
 survives under the --keep policy, so no group ever loses every copy.
 
+--similar-name additionally reports groups of files whose names
+look like copies of each other and that share a size: names are
+normalized by lower-casing, unifying separators (space, '-', '_',
+'.' in the stem), and stripping copy suffixes/prefixes such as
+" (1)", " copy", "-copy" or "Copy of ", so photo.jpg,
+Photo (1).jpg and photo-copy.jpg land in one similar-name group
+(the extension must still match). Similar-name groups are
+REPORT ONLY: name similarity never makes a file deletable. Each
+group is hashed and labelled identical / different / unknown, but
+--delete only ever removes members of exact content-duplicate
+groups — a similar-name file whose content differs from its
+namesakes always survives a delete run. It cannot be combined
+with --same-name (the opposite name policy). In report mode,
+similar-name groups alone still exit 1 (candidates found).
+
+--report-html FILE additionally writes a standalone HTML report
+(inline CSS, no external assets, no JavaScript; every path is
+HTML-escaped) with the exact groups, their keepers/statuses, and
+any similar-name section. Like --csv it is preflight-checked
+before scanning/deleting, and a path that is one of the duplicate
+or similar-name files (including via symlink/hard link) is
+refused with exit 2 instead of truncating that copy. It composes
+with --json, --csv (a different file), --similar-name and
+--delete/--dry-run (statuses then record what the run did).
+
 Content is compared with SHA-256 by default (--hash-algo). The other
 choices (md5, sha1, blake2b) trade strength for speed on very large
 scans: md5 is the fastest and is fine here because files are grouped
@@ -77,6 +104,7 @@ import argparse
 import csv
 import fnmatch
 import hashlib
+import html as html_lib
 import json
 import math
 import os
@@ -93,7 +121,7 @@ try:
 except ImportError:  # optional dependency; fallback below handles it
     send2trash = None
 
-__version__ = "1.13.0"
+__version__ = "1.14.0"
 
 CHUNK_SIZE = 1024 * 1024  # 1 MiB read chunks
 
@@ -517,6 +545,193 @@ def find_duplicates(root: Path, min_size: int = 0, max_size: int | None = None,
             skipped_outside_time_window)
 
 
+_COPY_PREFIX_RE = re.compile(r"^copy[\s_-]+of[\s_-]+", re.IGNORECASE)
+_COPY_SUFFIX_RES = (
+    re.compile(r"\s*\(\d+\)$"),                      # " (1)", "(2)"
+    re.compile(r"\s*\(copy\)$", re.IGNORECASE),      # " (copy)"
+    re.compile(r"[\s_.-]+copy(?:[\s_-]*\d+)?$",
+               re.IGNORECASE),                       # " copy", "-copy 2"
+)
+_SEPARATOR_RE = re.compile(r"[\s_.-]+")
+
+
+def normalize_similar_name(name: str) -> str:
+    """Normalized form of a basename for --similar-name grouping.
+
+    Lower-cases, strips copy markers ("Copy of " prefix; " (1)",
+    " (copy)", " copy" / "-copy" / "_copy" suffixes, repeatedly so
+    "photo copy (1).jpg" also reduces), and unifies separators
+    (space, '-', '_', '.' inside the stem) to single spaces. The
+    extension is kept (lower-cased), so photo.jpg never groups
+    with photo.png. A marker is never stripped if it would leave
+    an empty stem ("copy.jpg" and "(1).jpg" stay themselves), and
+    a bare trailing number is not a copy marker ("photo2.jpg"
+    stays "photo2.jpg"). This is a reporting heuristic only; it
+    never decides deletability (see find_similar_name_groups).
+    """
+    stem, ext = os.path.splitext(name)
+    changed = True
+    while changed:
+        changed = False
+        stripped = _COPY_PREFIX_RE.sub("", stem, count=1)
+        if stripped and stripped != stem:
+            stem, changed = stripped, True
+        for pattern in _COPY_SUFFIX_RES:
+            stripped = pattern.sub("", stem, count=1)
+            if stripped.strip() and stripped != stem:
+                stem, changed = stripped, True
+                break
+    stem = _SEPARATOR_RE.sub(" ", stem).strip().lower()
+    return stem + ext.lower()
+
+
+def find_similar_name_groups(root: Path, min_size: int = 0,
+                             max_size: int | None = None,
+                             exclude=None, hash_algo: str = "sha256",
+                             min_count: int = 2,
+                             newer_than: float | None = None,
+                             older_than: float | None = None) -> list[dict]:
+    """Report-only similar-name groups under *root* (--similar-name).
+
+    Files are grouped by (size, normalize_similar_name(basename))
+    under the same scan filters as find_duplicates (exclude,
+    size window, time window, hard links and non-regular files
+    skipped, symlinks not followed). Each candidate group of at
+    least *min_count* files is then hashed so the report can say
+    whether the content is actually identical, different, or could
+    not be fully hashed ("unknown").
+
+    SAFETY: these groups are for reporting only. Nothing here is
+    ever passed to remove_extras/plan_removal; --delete acts
+    solely on exact content-duplicate groups from
+    find_duplicates, so a similar-name file with different
+    content can never be deleted for looking like a copy.
+
+    Returns a list of dicts {normalized_name, size_bytes, files,
+    hashes (Path -> digest or None), content_status
+    ("identical"/"different"/"unknown"), content_identical,
+    exact_duplicate_subgroups}, ordered by size x (count - 1)
+    descending, then normalized name.
+    """
+    if min_count < 2:
+        raise ValueError(f"min_count must be >= 2, got {min_count!r}")
+    if (newer_than is not None and older_than is not None
+            and newer_than >= older_than):
+        raise ValueError(
+            "empty time window: --newer-than must be before "
+            "--older-than")
+    if not root.exists():
+        raise FileNotFoundError(f"path does not exist: {root}")
+    if not root.is_dir():
+        raise NotADirectoryError(f"not a directory: {root}")
+    with os.scandir(root):
+        pass
+    exclude_patterns = _normalize_exclude(exclude)
+    buckets: dict[tuple[int, str], list[Path]] = defaultdict(list)
+    seen_inodes: set[tuple[int, int]] = set()
+    for path in iter_files(root):
+        if exclude_patterns:
+            try:
+                rel = path.relative_to(root)
+            except ValueError:
+                rel = path
+            if _is_excluded(rel, exclude_patterns):
+                continue
+        try:
+            st = path.stat()
+        except OSError as exc:
+            print(f"warning: cannot stat {path}: {exc}", file=sys.stderr)
+            continue
+        if not stat.S_ISREG(st.st_mode):
+            continue
+        if ((newer_than is not None and st.st_mtime <= newer_than)
+                or (older_than is not None
+                    and st.st_mtime >= older_than)):
+            continue
+        inode_key = (st.st_dev, st.st_ino)
+        if inode_key in seen_inodes:
+            continue
+        seen_inodes.add(inode_key)
+        if st.st_size < min_size:
+            continue
+        if max_size is not None and st.st_size > max_size:
+            continue
+        buckets[(st.st_size,
+                  normalize_similar_name(path.name))].append(path)
+    groups: list[dict] = []
+    for (size, normalized), paths in buckets.items():
+        if len(paths) < min_count:
+            continue
+        paths = sorted(paths)
+        hashes = {p: hash_of(p, hash_algo) for p in paths}
+        digests = [d for d in hashes.values() if d is not None]
+        distinct = set(digests)
+        if len(digests) < len(paths):
+            content_status = "unknown"
+        elif len(distinct) == 1:
+            content_status = "identical"
+        else:
+            content_status = "different"
+        groups.append({
+            "normalized_name": normalized,
+            "size_bytes": size,
+            "files": paths,
+            "hashes": hashes,
+            "content_status": content_status,
+            "content_identical": content_status == "identical",
+            "exact_duplicate_subgroups": sum(
+                1 for d in distinct if digests.count(d) >= 2),
+        })
+    groups.sort(key=lambda g: (-g["size_bytes"] * (len(g["files"]) - 1),
+                               g["normalized_name"]))
+    return groups
+
+
+def _similar_group_json(group: dict) -> dict:
+    """JSON-serializable form of one similar-name group."""
+    return {
+        "normalized_name": group["normalized_name"],
+        "size_bytes": group["size_bytes"],
+        "size_human": format_bytes(group["size_bytes"]),
+        "count": len(group["files"]),
+        "content_status": group["content_status"],
+        "content_identical": group["content_identical"],
+        "exact_duplicate_subgroups":
+            group["exact_duplicate_subgroups"],
+        "report_only": True,
+        "files": [str(p) for p in group["files"]],
+        "file_hashes": [
+            {"path": str(p), "hash": group["hashes"].get(p)}
+            for p in group["files"]],
+    }
+
+
+def _similar_section_lines(similar_groups, fmt) -> list[str]:
+    """Text-report section for similar-name groups (report only)."""
+    if not similar_groups:
+        return []
+    lines = ["",
+             "Similar-name groups (report only — never deleted by "
+             "--delete; only exact content duplicates above are):"]
+    for i, group in enumerate(similar_groups, 1):
+        if group["content_status"] == "identical":
+            note = ("content: identical (exact duplicates; any "
+                    "deletion is via the exact group, not the name)")
+        elif group["content_status"] == "different":
+            note = ("content: different — NOT exact duplicates, "
+                    "these files are never auto-deleted")
+        else:
+            note = ("content: unknown (a file could not be hashed) "
+                    "— never auto-deleted on name alone")
+        lines.append(
+            f"Similar group {i}: {len(group['files'])} files, "
+            f"{fmt(group['size_bytes'])} each, normalized name "
+            f"{group['normalized_name']!r}, {note}")
+        for path in group["files"]:
+            lines.append(f"  {path}")
+    return lines
+
+
 def choose_keeper(group: list[Path], keep: str) -> Path:
     """Pick the one file in a group that survives a --delete run.
 
@@ -845,7 +1060,9 @@ def report_text(groups: list[list[Path]], scanned: int, root: Path,
                 keep: str = "first",
                 min_count: int = 2,
                 skipped_outside_time_window: int = 0,
-                same_name: bool = False) -> str:
+                same_name: bool = False,
+                similar_groups=None,
+                similar_name: bool = False) -> str:
     """Human-readable report, including a per-group size report.
 
     Each group line shows the size of one copy, the group's total size
@@ -885,8 +1102,16 @@ def report_text(groups: list[list[Path]], scanned: int, root: Path,
         lines.append("Only same-name duplicates are shown "
                      "(--same-name: identical basename, exact and "
                      "case-sensitive, plus identical content).")
+    if similar_name:
+        lines.append("Similar-name groups are report only "
+                     "(--similar-name: similar normalized name and "
+                     "same size; never auto-deleted).")
     if not groups:
-        lines.append("No duplicate files found.")
+        if similar_groups:
+            lines.append("No exact duplicate files found.")
+            lines.extend(_similar_section_lines(similar_groups, fmt))
+        else:
+            lines.append("No duplicate files found.")
         return "\n".join(lines) + "\n"
     total_wasted = sum(wasted_bytes(g) for g in groups)
     total_dup = sum(total_bytes(g) for g in groups)
@@ -916,6 +1141,7 @@ def report_text(groups: list[list[Path]], scanned: int, root: Path,
         lines.append(f"Wasted share: "
                      f"{100 * total_wasted / total_dup:.1f}% "
                      f"of duplicate bytes")
+    lines.extend(_similar_section_lines(similar_groups, fmt))
     return "\n".join(lines) + "\n"
 
 
@@ -931,7 +1157,9 @@ def report_json(groups: list[list[Path]], scanned: int, root: Path,
                 skipped_outside_time_window: int = 0,
                 newer_than: float | None = None,
                 older_than: float | None = None,
-                same_name: bool = False) -> str:
+                same_name: bool = False,
+                similar_groups=None,
+                similar_name: bool = False) -> str:
     json_groups = []
     for group in groups:
         keeper, reason = keeper_info(group, keep)
@@ -958,6 +1186,9 @@ def report_json(groups: list[list[Path]], scanned: int, root: Path,
         "hash_algo": hash_algo,
         "min_count": min_count,
         "same_name": same_name,
+        "similar_name": similar_name,
+        "similar_name_groups": [
+            _similar_group_json(g) for g in (similar_groups or [])],
         "skipped_below_min_size": skipped_below_min,
         "skipped_above_max_size": skipped_above_max,
         "skipped_hardlinks": skipped_hardlinks,
@@ -1031,21 +1262,25 @@ def write_csv_report(csv_path, rows: list[dict]) -> bool:
     return True
 
 
-def csv_path_collision(csv_path, groups: list[list[Path]]) -> Path | None:
-    """The duplicate file *csv_path* would overwrite, or None.
+def report_path_collision(report_path, groups, similar_groups=None):
+    """The scanned file *report_path* would overwrite, or None.
 
-    Writing the CSV report truncates its target, so pointing --csv at
-    a file in a duplicate group destroys that copy — and with
-    --delete, pointing it at the keeper used to delete every other
-    copy first and then overwrite the survivor with the report,
-    losing the content entirely while claiming it was "kept".
-    Symlinks are resolved and hard links are caught by comparing
-    (device, inode), so an alias of a group member collides too.
+    Writing a report truncates its target, so pointing --csv or
+    --report-html at a file in a duplicate group destroys that
+    copy — and with --delete, pointing it at the keeper used to
+    delete every other copy first and then overwrite the survivor
+    with the report, losing the content entirely while claiming
+    it was "kept". Similar-name group members are protected the
+    same way. Symlinks are resolved and hard links are caught by
+    comparing (device, inode), so an alias of a member collides
+    too. A symlink loop resolves to a RuntimeError, not OSError;
+    that is treated as "no resolvable target" here and refused
+    earlier by report_path_problem.
     """
-    target = Path(csv_path)
+    target = Path(report_path)
     try:
         resolved = target.resolve()
-    except OSError:
+    except (OSError, RuntimeError):
         resolved = target.absolute()
     target_inode = None
     try:
@@ -1053,53 +1288,239 @@ def csv_path_collision(csv_path, groups: list[list[Path]]) -> Path | None:
         target_inode = (st.st_dev, st.st_ino)
     except OSError:
         pass
-    for group in groups:
-        for path in group:
+    members: list[Path] = []
+    seen: set[str] = set()
+    for group in groups or []:
+        members.extend(group)
+    for group in similar_groups or []:
+        members.extend(group["files"])
+    for path in members:
+        if str(path) in seen:
+            continue
+        seen.add(str(path))
+        try:
+            if path.resolve() == resolved:
+                return path
+        except (OSError, RuntimeError):
+            if path.absolute() == resolved:
+                return path
+        if target_inode is not None:
             try:
-                if path.resolve() == resolved:
-                    return path
+                st = path.stat()
             except OSError:
-                if path.absolute() == resolved:
-                    return path
-            if target_inode is not None:
-                try:
-                    st = path.stat()
-                except OSError:
-                    continue
-                if (st.st_dev, st.st_ino) == target_inode:
-                    return path
+                continue
+            if (st.st_dev, st.st_ino) == target_inode:
+                return path
+    return None
+
+
+def csv_path_collision(csv_path, groups: list[list[Path]]) -> Path | None:
+    """The duplicate file *csv_path* would overwrite, or None.
+    See report_path_collision."""
+    return report_path_collision(csv_path, groups)
+
+
+def report_path_problem(report_path, flag: str = "--csv") -> str | None:
+    """Why report *report_path* cannot be written, or None if it can.
+
+    Checked BEFORE the scan and any --delete run. Writing the
+    report happens after deletion (the status column records what
+    the run did), so an unwritable path — a missing parent
+    directory, a directory as the target, a read-only location —
+    used to be discovered only after the duplicates were already
+    deleted: the run exited 2 over a deletion it had already
+    performed. This preflight refuses up front instead; it cannot
+    catch every race (permissions can still change), so the
+    writers keep their own error handling.
+
+    The destination a symlink points at is what gets checked:
+    a broken symlink into a missing directory used to pass this
+    preflight (its own parent exists and is writable, and
+    exists() is False for the link itself), so --delete removed
+    the duplicates and only then did writing the report fail.
+    A symlink loop is refused here too instead of crashing the
+    collision check's resolve() with a RuntimeError traceback.
+    """
+    target = Path(report_path)
+    if target.is_dir():
+        return f"{flag} path {report_path} is a directory"
+    effective = target
+    if target.is_symlink():
+        try:
+            effective = target.resolve()
+        except (OSError, RuntimeError):
+            return (f"{flag} path {report_path} cannot be written: "
+                    f"symlink loop or unresolvable symlink")
+        if effective.is_dir():
+            return f"{flag} path {report_path} is a directory"
+    if effective.exists():
+        if not os.access(effective, os.W_OK):
+            return f"{flag} path {report_path} is not writable"
+        return None
+    parent = effective.parent
+    if not parent.exists():
+        return (f"{flag} path {report_path} cannot be written: "
+                f"parent directory {parent} does not exist")
+    if not parent.is_dir():
+        return (f"{flag} path {report_path} cannot be written: "
+                f"{parent} is not a directory")
+    if not os.access(parent, os.W_OK | os.X_OK):
+        return (f"{flag} path {report_path} cannot be written: "
+                f"directory {parent} is not writable")
     return None
 
 
 def csv_path_problem(csv_path) -> str | None:
     """Why --csv *csv_path* cannot be written, or None if it can.
+    See report_path_problem."""
+    return report_path_problem(csv_path, "--csv")
 
-    Checked BEFORE the scan and any --delete run. Writing the report
-    happens after deletion (the status column records what the run
-    did), so an unwritable --csv path — a missing parent directory,
-    a directory as the target, a read-only location — used to be
-    discovered only after the duplicates were already deleted: the
-    run exited 2 with "cannot write CSV report" over a deletion it
-    had already performed. This preflight refuses up front instead;
-    it cannot catch every race (permissions can still change), so
-    write_csv_report keeps its own error handling.
+
+_HTML_STATUS_LABELS = {
+    "kept": "kept",
+    "duplicate": "duplicate",
+    "would_delete": "would delete",
+    "would_trash": "would trash",
+    "deleted": "deleted",
+    "trashed": "trashed",
+    "failed": "failed (still present)",
+    "gone": "gone before the run",
+}
+
+
+def render_html_report(groups, scanned: int, root: Path,
+                       keep: str = "first",
+                       hash_algo: str = "sha256",
+                       similar_groups=None,
+                       similar_name: bool = False,
+                       exact_rows=None,
+                       min_count: int = 2,
+                       same_name: bool = False) -> str:
+    """Standalone HTML report: inline CSS only, no external
+    assets, no JavaScript, and every dynamic value (paths above
+    all — a file may literally be named '<script>.txt') passed
+    through html.escape, so a crafted filename cannot inject
+    markup into the report.
+
+    *exact_rows* are build_csv_rows() rows (built before any
+    --delete run, statuses updated by it); when omitted they are
+    built here, which hashes each duplicate once more.
+    Similar-name groups get their own clearly-labelled
+    report-only section; a member that was also an exact
+    duplicate shows its exact-group status.
     """
-    target = Path(csv_path)
-    if target.is_dir():
-        return f"--csv path {csv_path} is a directory"
-    parent = target.parent
-    if not parent.exists():
-        return (f"--csv path {csv_path} cannot be written: "
-                f"parent directory {parent} does not exist")
-    if not parent.is_dir():
-        return (f"--csv path {csv_path} cannot be written: "
-                f"{parent} is not a directory")
-    if target.exists() and not os.access(target, os.W_OK):
-        return f"--csv path {csv_path} is not writable"
-    if not os.access(parent, os.W_OK | os.X_OK):
-        return (f"--csv path {csv_path} cannot be written: "
-                f"directory {parent} is not writable")
-    return None
+    esc = html_lib.escape
+    if exact_rows is None:
+        exact_rows = build_csv_rows(groups, keep, hash_algo)
+    status_by_path = {str(r["path"]): r["status"] for r in exact_rows}
+    rows_by_group: dict[int, list[dict]] = defaultdict(list)
+    for row in exact_rows:
+        rows_by_group[row["group_id"]].append(row)
+    total_wasted = sum(wasted_bytes(g) for g in groups)
+    total_dup = sum(total_bytes(g) for g in groups)
+    out = [
+        "<!DOCTYPE html>",
+        '<html lang="en">',
+        "<head>",
+        '<meta charset="utf-8">',
+        "<title>Duplicate files report</title>",
+        "<style>"
+        "body{font-family:system-ui,sans-serif;margin:2rem;"
+        "color:#1a1a1a;background:#fff}"
+        "table{border-collapse:collapse;margin:.5rem 0 1.5rem}"
+        "th,td{border:1px solid #ccc;padding:.3rem .6rem;"
+        "text-align:left;vertical-align:top}"
+        "code{word-break:break-all}"
+        ".warn{background:#fff4e5;border:1px solid #e0a800;"
+        "padding:.6rem 1rem}"
+        "</style>",
+        "</head>",
+        "<body>",
+        "<h1>Duplicate files report</h1>",
+        f"<p>Scanned {scanned} file(s) under "
+        f"<code>{esc(str(root))}</code>. Hash: {esc(hash_algo)}. "
+        f"Keep policy: {esc(keep)}."
+        + (f" Only groups with at least {min_count} copies."
+           if min_count > 2 else "")
+        + (" Same-name grouping only." if same_name else "")
+        + "</p>",
+    ]
+    if not groups:
+        out.append("<p>No exact duplicate files found.</p>")
+    else:
+        out.append(
+            f"<p>Found {len(groups)} duplicate group(s), "
+            f"{sum(len(g) for g in groups)} files, "
+            f"{esc(format_bytes(total_wasted))} wasted of "
+            f"{esc(format_bytes(total_dup))} in duplicate files.</p>")
+        for group_id, group in enumerate(groups, 1):
+            keeper, reason = keeper_info(group, keep)
+            size = _group_size(group)
+            out.append(
+                f"<h2>Group {group_id}: {len(group)} files, "
+                f"{esc(format_bytes(size))} each, "
+                f"{esc(format_bytes(total_bytes(group)))} total "
+                f"({esc(format_bytes(wasted_bytes(group)))} "
+                f"wasted)</h2>")
+            out.append(
+                f"<p>Kept: <code>{esc(str(keeper))}</code> "
+                f"({esc(reason)})</p>")
+            out.append("<table><tr><th>Path</th><th>Size</th>"
+                       "<th>Hash</th><th>Status</th></tr>")
+            for row in rows_by_group.get(group_id, []):
+                status = _HTML_STATUS_LABELS.get(
+                    row["status"], row["status"])
+                out.append(
+                    f"<tr><td><code>{esc(str(row['path']))}</code>"
+                    f"</td><td>{row['size_bytes']} byte(s)</td>"
+                    f"<td><code>{esc(row['hash'])}</code></td>"
+                    f"<td>{esc(status)}</td></tr>")
+            out.append("</table>")
+    if similar_name or similar_groups:
+        out.append("<h2>Similar-name groups (report only)</h2>")
+        out.append(
+            '<p class="warn">These files share a similar '
+            "normalized name and the same size. They are "
+            "<strong>never auto-deleted</strong>: --delete only "
+            "removes exact content duplicates above, so a "
+            "similar-name file whose content differs always "
+            "survives.</p>")
+        if not similar_groups:
+            out.append("<p>No similar-name groups found.</p>")
+        for i, group in enumerate(similar_groups or [], 1):
+            out.append(
+                f"<h3>Similar group {i}: {len(group['files'])} "
+                f"files, {esc(format_bytes(group['size_bytes']))} "
+                f"each, normalized name "
+                f"<code>{esc(group['normalized_name'])}</code>, "
+                f"content: {esc(group['content_status'])}</h3>")
+            out.append("<table><tr><th>Path</th><th>Hash</th>"
+                       "<th>Status</th></tr>")
+            for path in group["files"]:
+                digest = group["hashes"].get(path) or ""
+                status = _HTML_STATUS_LABELS.get(
+                    status_by_path.get(str(path), ""),
+                    "report only")
+                out.append(
+                    f"<tr><td><code>{esc(str(path))}</code></td>"
+                    f"<td><code>{esc(digest)}</code></td>"
+                    f"<td>{esc(status)}</td></tr>")
+            out.append("</table>")
+    out.extend(["</body>", "</html>", ""])
+    return "\n".join(out)
+
+
+def write_html_report(html_path, text: str) -> bool:
+    """Write the HTML report; True on success, else warn + False
+    (same contract as write_csv_report)."""
+    try:
+        with open(html_path, "w", encoding="utf-8") as f:
+            f.write(text)
+    except OSError as exc:
+        print(f"error: cannot write HTML report to {html_path}: "
+              f"{exc}", file=sys.stderr)
+        return False
+    return True
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -1141,6 +1562,22 @@ def build_parser() -> argparse.ArgumentParser:
              "--min-size/--max-size, --hash-algo, --min-count, "
              "--newer-than/--older-than, --csv, --json and --delete "
              "(one keeper per group still survives under --keep).",
+    )
+    parser.add_argument(
+        "--similar-name", action="store_true",
+        help="additionally report similar-name groups: files with "
+             "the same size whose basenames normalize to the same "
+             "name (case-insensitive, separators unified, copy "
+             "markers like ' (1)', ' copy', '-copy' or 'Copy of ' "
+             "stripped; extension must match), each labelled by "
+             "whether the content is identical, different or "
+             "unknown. REPORT ONLY: similar-name files are never "
+             "deleted by --delete unless they are also exact "
+             "content duplicates. Cannot be combined with "
+             "--same-name. Composes with the scan filters, --json, "
+             "--csv, --report-html and --delete (exact groups "
+             "only). In report mode similar-name groups alone "
+             "exit 1.",
     )
     parser.add_argument(
         "--newer-than", type=parse_time_filter, default=None,
@@ -1220,6 +1657,22 @@ def build_parser() -> argparse.ArgumentParser:
              "--human-readable and --delete; the text/JSON report still "
              "goes to stdout. Files are hashed once more for the CSV, "
              "so only use it when you need the export.",
+    )
+    parser.add_argument(
+        "--report-html", default=None, metavar="FILE",
+        help="also write a standalone HTML report to FILE (inline "
+             "CSS, no external assets or JavaScript, paths "
+             "HTML-escaped): exact groups with sizes, hashes, "
+             "keepers and statuses, plus the --similar-name "
+             "section when enabled. Statuses match --csv (kept / "
+             "duplicate, would_delete / would_trash on --dry-run, "
+             "deleted / trashed / failed / gone after --delete). "
+             "An unwritable path, or one that is a duplicate or "
+             "similar-name file (also via symlink/hard link), is "
+             "refused with exit 2 before anything is deleted; it "
+             "must differ from the --csv file. Composes with "
+             "--json, --csv, --similar-name and --delete; the "
+             "text/JSON report still goes to stdout.",
     )
     parser.add_argument(
         "--delete", action="store_true",
@@ -1312,6 +1765,35 @@ def main(argv: list[str] | None = None) -> int:
             # deletion that already happened.
             print(f"error: {problem}", file=sys.stderr)
             return 2
+    if args.similar_name and args.same_name:
+        print("error: --similar-name and --same-name cannot be used "
+              "together (opposite name policies)", file=sys.stderr)
+        return 2
+    if args.report_html:
+        problem = report_path_problem(args.report_html,
+                                      "--report-html")
+        if problem is not None:
+            # Same preflight as --csv: refuse before scanning or
+            # deleting, not after a --delete run already happened.
+            print(f"error: {problem}", file=sys.stderr)
+            return 2
+    if args.csv and args.report_html:
+        try:
+            same_target = (Path(args.csv).resolve()
+                           == Path(args.report_html).resolve())
+        except (OSError, RuntimeError):
+            same_target = False
+        if not same_target:
+            try:
+                a, b = Path(args.csv).stat(), Path(args.report_html).stat()
+                same_target = (a.st_dev, a.st_ino) == (b.st_dev, b.st_ino)
+            except OSError:
+                pass
+        if same_target:
+            print("error: --csv and --report-html must be different "
+                  "files (each report would overwrite the other)",
+                  file=sys.stderr)
+            return 2
     if args.trash and not args.delete:
         print("error: --trash requires --delete", file=sys.stderr)
         return 2
@@ -1367,6 +1849,13 @@ def main(argv: list[str] | None = None) -> int:
             hash_algo=args.hash_algo, min_count=args.min_count,
             newer_than=args.newer_than, older_than=args.older_than,
             same_name=args.same_name)
+        # Report-only: similar-name groups are computed for the
+        # reports and are never handed to the delete paths below.
+        similar_groups = find_similar_name_groups(
+            args.path, args.min_size, max_size=args.max_size,
+            exclude=args.exclude, hash_algo=args.hash_algo,
+            min_count=args.min_count, newer_than=args.newer_than,
+            older_than=args.older_than) if args.similar_name else []
     except OSError as exc:
         # FileNotFoundError / NotADirectoryError from a bad path, and
         # PermissionError from an unreadable scan root (see the
@@ -1375,16 +1864,21 @@ def main(argv: list[str] | None = None) -> int:
         print(f"error: {exc}", file=sys.stderr)
         return 2
 
-    if args.csv:
-        collision = csv_path_collision(args.csv, groups)
+    for flag, report_path in (("--csv", args.csv),
+                              ("--report-html", args.report_html)):
+        if not report_path:
+            continue
+        collision = report_path_collision(report_path, groups,
+                                          similar_groups)
         if collision is not None:
-            # Refuse before anything is reported, deleted or written:
-            # the CSV would truncate a duplicate file (see
-            # csv_path_collision), possibly the only surviving copy.
-            print(f"error: --csv path {args.csv} is the duplicate file "
-                  f"{collision}; writing the report there would "
-                  f"overwrite it. Choose a different --csv path.",
-                  file=sys.stderr)
+            # Refuse before anything is reported, deleted or
+            # written: the report would truncate a scanned file
+            # (see report_path_collision), possibly the keeper —
+            # the only surviving copy after a --delete run.
+            print(f"error: {flag} path {report_path} is the "
+                  f"duplicate file {collision}; writing the report "
+                  f"there would overwrite it. Choose a different "
+                  f"{flag} path.", file=sys.stderr)
             return 2
 
     # Build the --csv rows now, before any --delete run removes files:
@@ -1392,6 +1886,29 @@ def main(argv: list[str] | None = None) -> int:
     # delete/dry-run branches below only update the status column.
     csv_rows = build_csv_rows(groups, keep, args.hash_algo) \
         if args.csv else None
+    # The HTML report shares the same rows/statuses; build them
+    # even without --csv so hashes survive a --delete run.
+    exact_rows = csv_rows if csv_rows is not None else (
+        build_csv_rows(groups, keep, args.hash_algo)
+        if args.report_html else None)
+
+    def write_reports() -> bool:
+        ok = True
+        if csv_rows is not None \
+                and not write_csv_report(args.csv, csv_rows):
+            ok = False
+        if args.report_html and not write_html_report(
+                args.report_html,
+                render_html_report(
+                    groups, scanned, args.path, keep=keep,
+                    hash_algo=args.hash_algo,
+                    similar_groups=similar_groups,
+                    similar_name=args.similar_name,
+                    exact_rows=exact_rows,
+                    min_count=args.min_count,
+                    same_name=args.same_name)):
+            ok = False
+        return ok
 
     def report():
         if args.json:
@@ -1403,7 +1920,9 @@ def main(argv: list[str] | None = None) -> int:
                 min_count=args.min_count,
                 skipped_outside_time_window=skipped_outside_time_window,
                 newer_than=args.newer_than, older_than=args.older_than,
-                same_name=args.same_name)
+                same_name=args.same_name,
+                similar_groups=similar_groups,
+                similar_name=args.similar_name)
         return report_text(
             groups, scanned, args.path, skipped,
             skipped_links, skipped_excluded,
@@ -1411,13 +1930,14 @@ def main(argv: list[str] | None = None) -> int:
             human_readable=args.human_readable, keep=keep,
             min_count=args.min_count,
             skipped_outside_time_window=skipped_outside_time_window,
-            same_name=args.same_name)
+            same_name=args.same_name, similar_groups=similar_groups,
+            similar_name=args.similar_name)
 
     if args.delete:
         if not groups:
+            # Similar-name groups alone delete nothing, ever.
             print(report(), end="")
-            if csv_rows is not None \
-                    and not write_csv_report(args.csv, csv_rows):
+            if not write_reports():
                 return 2
             return 0
         # Decide the keepers once, before anything is deleted, so the
@@ -1444,6 +1964,10 @@ def main(argv: list[str] | None = None) -> int:
                     "kept_policy": keep,
                     "min_count": args.min_count,
                     "same_name": args.same_name,
+                    "similar_name": args.similar_name,
+                    "similar_name_groups": [
+                        _similar_group_json(g)
+                        for g in similar_groups],
                     "newer_than": format_time_filter(args.newer_than),
                     "older_than": format_time_filter(args.older_than),
                     "skipped_outside_time_window":
@@ -1473,26 +1997,29 @@ def main(argv: list[str] | None = None) -> int:
                              if removed_dirs else ""))
                 for keeper, reason in keepers:
                     print(f"  kept: {keeper} ({reason})")
-            if csv_rows is not None:
-                for row in csv_rows:
+                for line in _similar_section_lines(
+                        similar_groups, lambda n: f"{n} byte(s)"):
+                    print(line)
+            if exact_rows is not None:
+                for row in exact_rows:
                     if row["status"] == "duplicate":
                         row["status"] = ("would_trash" if args.trash
                                          else "would_delete")
-                if not write_csv_report(args.csv, csv_rows):
-                    return 2
+            if not write_reports():
+                return 2
             return 0
         # Which extras existed before the run, so the CSV can tell
         # "deleted"/"trashed" from "gone" (already vanished before the
         # run) and "failed" (still there afterwards).
         existed_before: dict[Path, bool] = {}
-        if csv_rows is not None:
-            for row in csv_rows:
+        if exact_rows is not None:
+            for row in exact_rows:
                 if row["status"] == "duplicate":
                     existed_before[row["path"]] = row["path"].exists()
         removed, freed, trashed = remove_extras(
             groups, keep, trash=args.trash)
-        if csv_rows is not None:
-            for row in csv_rows:
+        if exact_rows is not None:
+            for row in exact_rows:
                 if row["status"] != "duplicate":
                     continue
                 if not existed_before[row["path"]]:
@@ -1516,6 +2043,9 @@ def main(argv: list[str] | None = None) -> int:
                 "kept_policy": keep,
                 "min_count": args.min_count,
                 "same_name": args.same_name,
+                "similar_name": args.similar_name,
+                "similar_name_groups": [
+                    _similar_group_json(g) for g in similar_groups],
                 "newer_than": format_time_filter(args.newer_than),
                 "older_than": format_time_filter(args.older_than),
                 "skipped_outside_time_window":
@@ -1539,15 +2069,18 @@ def main(argv: list[str] | None = None) -> int:
                      if removed_dirs else ""))
             for keeper, reason in keepers:
                 print(f"  kept: {keeper} ({reason})")
-        if csv_rows is not None and not write_csv_report(args.csv,
-                                                         csv_rows):
+        if not args.json:
+            for line in _similar_section_lines(
+                    similar_groups, lambda n: f"{n} byte(s)"):
+                print(line)
+        if not write_reports():
             return 2
         return 0
 
     print(report(), end="")
-    if csv_rows is not None and not write_csv_report(args.csv, csv_rows):
+    if not write_reports():
         return 2
-    return 1 if groups else 0
+    return 1 if groups or similar_groups else 0
 
 
 if __name__ == "__main__":

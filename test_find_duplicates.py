@@ -24,7 +24,12 @@ already removed the duplicates, --same-name (v1.13.0: group only
 identical basenames, exact/case-sensitive, plus identical content),
 and the keeper-replaced fix (v1.13.0): a group member replaced by a
 directory or symlink used to be picked as keeper, so --delete
-removed every real remaining copy.
+removed every real remaining copy, --similar-name (v1.14.0:
+report-only fuzzy-name groups, never auto-deleted) and
+--report-html (v1.14.0: standalone escaped HTML report), and the
+report-path symlink fix (v1.14.0): a --csv symlink into a missing
+directory passed preflight, so --delete ran before the write
+failed (a symlink loop crashed with a traceback).
 
 Run:  python -m unittest test_find_duplicates -v
 All fixtures use files of known sizes so the wasted-bytes arithmetic can
@@ -1497,13 +1502,13 @@ class CsvReportTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 2)
         self.assertIn("cannot be written", proc.stderr)
 
-    def test_version_is_1_13_0(self):
-        self.assertEqual(fd.__version__, "1.13.0")
+    def test_version_is_1_14_0(self):
+        self.assertEqual(fd.__version__, "1.14.0")
         proc = subprocess.run(
             [sys.executable, str(SCRIPT), "--version"],
             capture_output=True, text=True)
         self.assertEqual(proc.returncode, 0)
-        self.assertIn("1.13.0", proc.stdout)
+        self.assertIn("1.14.0", proc.stdout)
 
 
 class DeleteRequiresKeepTests(unittest.TestCase):
@@ -2117,6 +2122,321 @@ class KeeperReplacedTests(unittest.TestCase):
         self.assertEqual(removed, 1)
         self.assertTrue((self.root / "b.txt").exists())
         self.assertFalse(a.is_symlink())
+
+
+class SimilarNameTests(unittest.TestCase):
+    """--similar-name (v1.14.0): report-only groups of same-size
+    files whose names normalize alike (case, separators, copy
+    markers). Name similarity NEVER makes a file deletable:
+    --delete acts only on exact content-duplicate groups."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        # Exact duplicates under copy-like names.
+        (self.root / "photo.jpg").write_bytes(b"P" * 100)
+        (self.root / "Photo (1).jpg").write_bytes(b"P" * 100)
+        # Similar name + same size, DIFFERENT content: report only.
+        (self.root / "photo-copy.jpg").write_bytes(b"Q" * 100)
+        # Similar name, different size: not grouped.
+        (self.root / "photo copy.jpg").write_bytes(b"P" * 50)
+        # Different extension: never grouped with .jpg (and
+        # different content, so it is no exact duplicate either).
+        (self.root / "photo.png").write_bytes(b"R" * 100)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def run_cli(self, *args):
+        return subprocess.run(
+            [sys.executable, str(SCRIPT), str(self.root), *args],
+            capture_output=True, text=True)
+
+    def test_normalize_similar_name(self):
+        n = fd.normalize_similar_name
+        self.assertEqual(n("photo.jpg"), "photo.jpg")
+        self.assertEqual(n("Photo (1).JPG"), "photo.jpg")
+        self.assertEqual(n("photo copy.jpg"), "photo.jpg")
+        self.assertEqual(n("photo-copy.jpg"), "photo.jpg")
+        self.assertEqual(n("photo_copy 2.jpg"), "photo.jpg")
+        self.assertEqual(n("Copy of photo.jpg"), "photo.jpg")
+        self.assertEqual(n("photo copy (1).jpg"), "photo.jpg")
+        self.assertEqual(n("my-photo_final.jpg"), "my photo final.jpg")
+        self.assertEqual(n("my_photo-final.jpg"), "my photo final.jpg")
+        # Not copy markers: bare numbers / real words stay.
+        self.assertEqual(n("photo2.jpg"), "photo2.jpg")
+        self.assertEqual(n("photocopy.jpg"), "photocopy.jpg")
+        self.assertEqual(n("copy.jpg"), "copy.jpg")
+        self.assertNotEqual(n("photo.png"), n("photo.jpg"))
+
+    def test_api_similar_group_labels_different_content(self):
+        groups = fd.find_similar_name_groups(self.root)
+        self.assertEqual(len(groups), 1)
+        group = groups[0]
+        self.assertEqual(group["normalized_name"], "photo.jpg")
+        self.assertEqual(
+            {p.name for p in group["files"]},
+            {"photo.jpg", "Photo (1).jpg", "photo-copy.jpg"})
+        self.assertEqual(group["content_status"], "different")
+        self.assertFalse(group["content_identical"])
+        self.assertEqual(group["exact_duplicate_subgroups"], 1)
+
+    def test_cli_text_and_json_similar_name(self):
+        proc = self.run_cli("--similar-name")
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("Similar-name groups (report only", proc.stdout)
+        self.assertIn("content: different", proc.stdout)
+        self.assertIn("photo-copy.jpg", proc.stdout)
+        proc = self.run_cli("--similar-name", "--json")
+        self.assertEqual(proc.returncode, 1)
+        payload = json.loads(proc.stdout)
+        self.assertTrue(payload["similar_name"])
+        self.assertEqual(len(payload["similar_name_groups"]), 1)
+        sg = payload["similar_name_groups"][0]
+        self.assertTrue(sg["report_only"])
+        self.assertEqual(sg["content_status"], "different")
+        self.assertEqual(sg["count"], 3)
+
+    def test_delete_never_removes_different_content_namesake(self):
+        proc = self.run_cli(
+            "--similar-name", "--delete", "--keep", "first")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("Deleted 1 duplicate file(s)", proc.stdout)
+        # The different-content namesake always survives; exactly
+        # one of the exact pair survives too.
+        self.assertTrue((self.root / "photo-copy.jpg").exists())
+        survivors = [name for name in ("photo.jpg", "Photo (1).jpg")
+                     if (self.root / name).exists()]
+        self.assertEqual(len(survivors), 1)
+
+    def test_similar_only_delete_removes_nothing(self):
+        root = self.root / "only"
+        root.mkdir()
+        (root / "doc.txt").write_bytes(b"A" * 10)
+        (root / "doc (1).txt").write_bytes(b"B" * 10)
+        proc = subprocess.run(
+            [sys.executable, str(SCRIPT), str(root),
+             "--similar-name", "--delete", "--keep", "first"],
+            capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("No exact duplicate files found.", proc.stdout)
+        self.assertTrue((root / "doc.txt").exists())
+        self.assertTrue((root / "doc (1).txt").exists())
+        # Report mode: candidates found -> exit 1.
+        proc = subprocess.run(
+            [sys.executable, str(SCRIPT), str(root), "--similar-name"],
+            capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 1)
+
+    def test_similar_name_with_same_name_is_usage_error(self):
+        proc = self.run_cli(
+            "--similar-name", "--same-name",
+            "--delete", "--keep", "first")
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("cannot be used together", proc.stderr)
+        self.assertTrue((self.root / "photo.jpg").exists())
+        self.assertTrue((self.root / "Photo (1).jpg").exists())
+
+    def test_similar_name_composes_with_filters(self):
+        # Excluding the different-content file leaves an identical
+        # pair; min-count 3 still sees the triple, 4 sees nothing.
+        groups = fd.find_similar_name_groups(
+            self.root, exclude=["photo-copy.jpg"])
+        self.assertEqual(len(groups), 1)
+        self.assertEqual(groups[0]["content_status"], "identical")
+        self.assertTrue(groups[0]["content_identical"])
+        proc = self.run_cli("--similar-name", "--min-count", "4",
+                            "--json")
+        payload = json.loads(proc.stdout)
+        self.assertEqual(payload["similar_name_groups"], [])
+        proc = self.run_cli("--similar-name", "--min-size", "101")
+        self.assertEqual(proc.returncode, 0)
+        self.assertIn("No duplicate files found.", proc.stdout)
+
+
+class HtmlReportTests(unittest.TestCase):
+    """--report-html (v1.14.0): standalone HTML report (inline
+    CSS, no external assets/JS, paths escaped), with the same
+    preflight + collision guards as --csv."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        (self.root / "a.txt").write_bytes(b"A" * 100)
+        (self.root / "b.txt").write_bytes(b"A" * 100)
+        (self.root / "unique.txt").write_bytes(b"U" * 10)
+        self.html_path = self.root / "report.html"
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def run_cli(self, *args):
+        return subprocess.run(
+            [sys.executable, str(SCRIPT), str(self.root), *args],
+            capture_output=True, text=True)
+
+    def test_html_report_mode(self):
+        proc = self.run_cli("--report-html", str(self.html_path))
+        self.assertEqual(proc.returncode, 1, proc.stderr)
+        text = self.html_path.read_text(encoding="utf-8")
+        self.assertIn("<!DOCTYPE html>", text)
+        self.assertIn("Group 1: 2 files", text)
+        self.assertIn("a.txt", text)
+        self.assertIn("<td>kept</td>", text)
+        self.assertIn("<td>duplicate</td>", text)
+        # Standalone: no external assets, no scripts.
+        self.assertNotIn("http://", text)
+        self.assertNotIn("https://", text)
+        self.assertNotIn("<script", text.lower())
+        self.assertNotIn("<link", text.lower())
+
+    def test_html_escapes_crafted_filenames(self):
+        (self.root / "x").mkdir()
+        (self.root / "y").mkdir()
+        name = "<script>alert(1)&.txt"
+        (self.root / "x" / name).write_bytes(b"S" * 10)
+        (self.root / "y" / name).write_bytes(b"S" * 10)
+        proc = self.run_cli("--report-html", str(self.html_path))
+        self.assertEqual(proc.returncode, 1, proc.stderr)
+        text = self.html_path.read_text(encoding="utf-8")
+        self.assertIn("&lt;script&gt;alert(1)&amp;.txt", text)
+        self.assertNotIn("<script>alert", text)
+
+    def test_html_no_duplicates_still_written(self):
+        root = self.root / "clean"
+        root.mkdir()
+        (root / "one.txt").write_bytes(b"1")
+        html_path = root / "report.html"
+        proc = subprocess.run(
+            [sys.executable, str(SCRIPT), str(root),
+             "--report-html", str(html_path)],
+            capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("No exact duplicate files found.",
+                      html_path.read_text(encoding="utf-8"))
+
+    def test_html_delete_and_dry_run_statuses(self):
+        proc = self.run_cli("--report-html", str(self.html_path),
+                            "--delete", "--keep", "first",
+                            "--dry-run")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("<td>would delete</td>",
+                      self.html_path.read_text(encoding="utf-8"))
+        self.assertTrue((self.root / "b.txt").exists())
+        proc = self.run_cli("--report-html", str(self.html_path),
+                            "--delete", "--keep", "first")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        text = self.html_path.read_text(encoding="utf-8")
+        self.assertIn("<td>deleted</td>", text)
+        self.assertIn("<td>kept</td>", text)
+        self.assertFalse((self.root / "b.txt").exists())
+        self.assertTrue((self.root / "a.txt").exists())
+
+    def test_html_at_keeper_delete_refused_nothing_deleted(self):
+        proc = self.run_cli("--report-html",
+                            str(self.root / "a.txt"),
+                            "--delete", "--keep", "first")
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("--report-html path", proc.stderr)
+        self.assertEqual((self.root / "a.txt").read_bytes(),
+                         b"A" * 100)
+        self.assertTrue((self.root / "b.txt").exists())
+
+    def test_html_symlink_to_keeper_and_bad_paths_refused(self):
+        link = self.root / "link.html"
+        link.symlink_to(self.root / "a.txt")
+        proc = self.run_cli("--report-html", str(link),
+                            "--delete", "--keep", "first")
+        self.assertEqual(proc.returncode, 2)
+        self.assertTrue((self.root / "b.txt").exists())
+        # Missing parent: refused before any deletion.
+        proc = self.run_cli(
+            "--report-html", str(self.root / "nope" / "r.html"),
+            "--delete", "--keep", "first")
+        self.assertEqual(proc.returncode, 2)
+        self.assertTrue((self.root / "b.txt").exists())
+        # Directory target and same file as --csv: usage errors.
+        proc = self.run_cli("--report-html", str(self.root))
+        self.assertEqual(proc.returncode, 2)
+        proc = self.run_cli("--report-html", str(self.html_path),
+                            "--csv", str(self.html_path))
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("must be different files", proc.stderr)
+
+    def test_html_with_similar_name_section(self):
+        (self.root / "photo.jpg").write_bytes(b"P" * 100)
+        (self.root / "photo-copy.jpg").write_bytes(b"Q" * 100)
+        # The report may not overwrite a similar-name member either.
+        proc = self.run_cli(
+            "--similar-name", "--report-html",
+            str(self.root / "photo-copy.jpg"),
+            "--delete", "--keep", "first")
+        self.assertEqual(proc.returncode, 2)
+        self.assertEqual((self.root / "photo-copy.jpg").read_bytes(),
+                         b"Q" * 100)
+        proc = self.run_cli("--similar-name",
+                            "--report-html", str(self.html_path),
+                            "--delete", "--keep", "first")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        text = self.html_path.read_text(encoding="utf-8")
+        self.assertIn("Similar-name groups (report only)", text)
+        self.assertIn("never auto-deleted", text)
+        self.assertIn("photo-copy.jpg", text)
+        self.assertTrue((self.root / "photo-copy.jpg").exists())
+
+
+class ReportPathSymlinkTests(unittest.TestCase):
+    """Regression (v1.14.0 fix): a --csv path that is a broken
+    symlink into a missing directory passed the preflight (the
+    link's own parent exists; exists() is False for the link), so
+    --delete removed the duplicates and only then did writing
+    the CSV fail with exit 2. A symlink loop crashed the
+    collision check with a RuntimeError traceback. The symlink
+    destination is now what the preflight checks."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        (self.root / "a.txt").write_bytes(b"A" * 100)
+        (self.root / "b.txt").write_bytes(b"A" * 100)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def run_cli(self, *args):
+        return subprocess.run(
+            [sys.executable, str(SCRIPT), str(self.root), *args],
+            capture_output=True, text=True)
+
+    def test_csv_broken_symlink_delete_refused_nothing_deleted(self):
+        link = self.root / "report.csv"
+        link.symlink_to(self.root / "missing" / "report.csv")
+        self.assertIsNotNone(fd.csv_path_problem(link))
+        proc = self.run_cli("--csv", str(link),
+                            "--delete", "--keep", "first")
+        self.assertEqual(proc.returncode, 2)
+        self.assertTrue((self.root / "a.txt").exists())
+        self.assertTrue((self.root / "b.txt").exists())
+
+    def test_csv_symlink_loop_is_clean_usage_error(self):
+        link = self.root / "loop.csv"
+        link.symlink_to(link)
+        self.assertIsNotNone(fd.csv_path_problem(link))
+        proc = self.run_cli("--csv", str(link),
+                            "--delete", "--keep", "first")
+        self.assertEqual(proc.returncode, 2)
+        self.assertNotIn("Traceback", proc.stderr)
+        self.assertTrue((self.root / "b.txt").exists())
+
+    def test_report_symlink_to_writable_target_still_works(self):
+        target = self.root / "real-report.csv"
+        link = self.root / "link.csv"
+        link.symlink_to(target)
+        self.assertIsNone(fd.csv_path_problem(link))
+        proc = self.run_cli("--csv", str(link))
+        self.assertEqual(proc.returncode, 1, proc.stderr)
+        self.assertIn("group_id", target.read_text(encoding="utf-8"))
+
 
 
 if __name__ == "__main__":
