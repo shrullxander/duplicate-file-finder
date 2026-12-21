@@ -150,6 +150,24 @@ files with the same size *and* the same digest. The `--json` report
 names the algorithm used (`"hash_algo": "md5"`), so a report always
 says how its groups were established.
 
+### Pretty JSON with `--report-json-pretty`
+
+`--json` prints the report with 2-space indent in a documented key
+order. `--report-json-pretty` prints the same payload pretty-printed
+with 2-space indent **and sorted (stable) keys**, so saved reports
+diff cleanly from run to run:
+
+```bash
+python find_duplicates.py ~/Downloads --report-json-pretty > report.json
+```
+
+- It **implies `--json`** — the flag alone is enough; passing both
+  gives the same pretty output.
+- The `--delete` and `--dry-run` JSON summaries are formatted the
+  same way when the flag is set.
+- The payload is identical to `--json` (same fields, same values);
+  only key order changes. Plain `--json` is unchanged.
+
 ### Only same-name duplicates (`--same-name`)
 
 By default any two files with identical content are duplicates, whatever
@@ -351,23 +369,35 @@ python find_duplicates.py ~/Downloads --delete --keep newest
 
 # Keep the oldest copy
 python find_duplicates.py ~/Downloads --delete --keep oldest
+
+# Keep the copy with the shortest path (ties broken lexicographically)
+python find_duplicates.py ~/Downloads --delete --keep shortest-path
 ```
 
-The `--keep-oldest` and `--keep-newest` flags are shorthands for
-`--keep oldest` and `--keep newest`:
+The `--keep-oldest`, `--keep-newest` and `--keep-shortest-path`
+flags are shorthands for `--keep oldest`, `--keep newest` and
+`--keep shortest-path`:
 
 ```bash
 python find_duplicates.py ~/Downloads --delete --keep-oldest
 python find_duplicates.py ~/Downloads --delete --keep-newest --trash
+python find_duplicates.py ~/Downloads --delete --keep-shortest-path
 ```
 
-- The two flags cannot be used together, and neither can be combined
+`--keep-shortest-path` keeps the surviving copy whose path string is
+shortest (character count), which usually means the copy closest to
+the top of the tree; equal-length paths are broken lexicographically,
+so the choice is deterministic. A copy that vanished or was replaced
+by a directory/symlink since the scan can never be the keeper, so a
+group never loses its last real copy.
+
+- The three flags cannot be used together, and none can be combined
   with `--keep` — both are usage errors (exit 2).
-- Both flags require `--delete` (like `--trash` and `--dry-run`);
-  without it they are a usage error (exit 2).
+- All three flags require `--delete` (like `--trash` and
+  `--dry-run`); without it they are a usage error (exit 2).
 - They compose with `--exclude`, `--min-size`, `--max-size`,
-  `--min-count`, `--hash-algo`, `--dry-run`, `--trash`, and
-  `--delete-empty-dirs`.
+  `--min-count`, `--hash-algo`, `--dry-run`, `--trash`,
+  `--report-json-pretty`, and `--delete-empty-dirs`.
 
 Before anything is deleted, the report already says which copy would
 survive and why: the text report adds a `kept:` line to every group,
@@ -384,8 +414,12 @@ Group 1: 3 files, 917504 byte(s) each, ...
 
 The `--delete` summary (text and `--json`) lists the same kept files
 (`"kept_files"` in JSON), and `--dry-run` previews them before anything
-is removed. Pass `--keep oldest` or `--keep newest` in report mode
-(without `--delete`) to preview a different policy's keepers.
+is removed. Pass `--keep oldest`, `--keep newest` or
+`--keep shortest-path` in report mode (without `--delete`) to preview
+a different policy's keepers — the report's `kept:` line then reads
+e.g. `kept: /home/user/Downloads/photo.jpg (shortest path (32
+characters, lexicographic tie-break))`, and the JSON group carries
+`"kept_policy": "shortest-path"`.
 
 There is no undo. Check the report first, back up anything important, and
 only then run `--delete`.
@@ -460,7 +494,7 @@ Deleted 2 duplicate file(s), freed 200 byte(s) (kept: first). Removed 2 empty di
 | ---- | ------- |
 | 0 | No duplicates found (or a `--delete` run completed) |
 | 1 | Duplicates found, or `--similar-name` groups found (report mode only) |
-| 2 | Usage / input error (missing path, not a directory, bad `--min-size` / `--max-size` / `--min-count`, `--csv` / `--report-html` path overwriting a scanned file, `--similar-name` with `--same-name`) |
+| 2 | Usage / input error (missing path, not a directory, bad `--min-size` / `--max-size` / `--min-count`, `--csv` / `--report-html` path overwriting a scanned file, `--similar-name` with `--same-name`, conflicting `--keep` / `--keep-oldest` / `--keep-newest` / `--keep-shortest-path`) |
 
 ## Honest limits
 
@@ -499,7 +533,13 @@ Deleted 2 duplicate file(s), freed 200 byte(s) (kept: first). Removed 2 empty di
 - **Timestamps decide `--keep newest/oldest`.** If two copies have identical
   modification times, the tie is broken by the order Python's `max`/`min`
   encounters them (first in path order wins); do not rely on it for exact
-  ties.
+  ties. `--keep shortest-path` compares path-string lengths (not directory
+  depth) and breaks ties lexicographically, so it is fully deterministic.
+- **A copy replaced after the scan is left alone.** If a duplicate's path
+  has become a symlink, directory, FIFO or other non-regular file by the
+  time `--delete` runs, it is warned about and skipped — never unlinked,
+  trashed, or counted as freed space — and it can never be chosen as the
+  keeper either.
 - **Not a backup tool.** It finds duplicates; it does not verify that the
   surviving copy is the "right" one, check file integrity beyond the hash,
   or protect against deleting the only copy if the keeper is later removed.

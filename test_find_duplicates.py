@@ -29,7 +29,13 @@ report-only fuzzy-name groups, never auto-deleted) and
 --report-html (v1.14.0: standalone escaped HTML report), and the
 report-path symlink fix (v1.14.0): a --csv symlink into a missing
 directory passed preflight, so --delete ran before the write
-failed (a symlink loop crashed with a traceback).
+failed (a symlink loop crashed with a traceback),
+--keep-shortest-path (v1.15.0: keeper = shortest path string,
+lexicographic tie-break) and --report-json-pretty (v1.15.0:
+pretty JSON, 2-space indent, sorted keys, implies --json), and
+the replaced-extra fix (v1.15.0): an extra replaced by a symlink
+or non-regular file after the scan used to be unlinked/trashed
+and counted as freed at the symlink target's size.
 
 Run:  python -m unittest test_find_duplicates -v
 All fixtures use files of known sizes so the wasted-bytes arithmetic can
@@ -1502,13 +1508,13 @@ class CsvReportTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 2)
         self.assertIn("cannot be written", proc.stderr)
 
-    def test_version_is_1_14_0(self):
-        self.assertEqual(fd.__version__, "1.14.0")
+    def test_version_is_1_15_0(self):
+        self.assertEqual(fd.__version__, "1.15.0")
         proc = subprocess.run(
             [sys.executable, str(SCRIPT), "--version"],
             capture_output=True, text=True)
         self.assertEqual(proc.returncode, 0)
-        self.assertIn("1.14.0", proc.stdout)
+        self.assertIn("1.15.0", proc.stdout)
 
 
 class DeleteRequiresKeepTests(unittest.TestCase):
@@ -2116,12 +2122,15 @@ class KeeperReplacedTests(unittest.TestCase):
         self.assertEqual(
             fd.choose_keeper(self.groups[0], "newest"),
             self.root / "b.txt")
-        removed, _freed, _trashed = fd.remove_extras(
-            self.groups, "newest")
-        # The symlink extra is unlinked; the real copy survives.
-        self.assertEqual(removed, 1)
+        with contextlib.redirect_stderr(io.StringIO()):
+            removed, freed, _trashed = fd.remove_extras(
+                self.groups, "newest")
+        # Since v1.15.0 the symlink extra is left in place too (it
+        # is not a duplicate copy; unlinking it used to count the
+        # target's size as freed). The real copy survives.
+        self.assertEqual((removed, freed), (0, 0))
         self.assertTrue((self.root / "b.txt").exists())
-        self.assertFalse(a.is_symlink())
+        self.assertTrue(a.is_symlink())
 
 
 class SimilarNameTests(unittest.TestCase):
@@ -2437,6 +2446,376 @@ class ReportPathSymlinkTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 1, proc.stderr)
         self.assertIn("group_id", target.read_text(encoding="utf-8"))
 
+
+
+class KeepShortestPathTests(unittest.TestCase):
+    """--keep-shortest-path (v1.15.0): the keeper is the surviving
+    copy with the shortest path string (ties lexicographic), via
+    the flag (requires --delete) or --keep shortest-path (report
+    mode previews it).
+
+    Fixture groups:
+      D (100 B): aaaaaaaaaaaaaaaaaaaa/long.txt (alphabetically
+        first, longest), mid/b.txt, z.txt (shortest)
+      E (50 B, tie): ab/f.bin and ac/f.bin — equal path lengths,
+        lexicographic tie-break keeps ab/f.bin
+    """
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        long_dir = self.root / "aaaaaaaaaaaaaaaaaaaa"
+        long_dir.mkdir()
+        (long_dir / "long.txt").write_bytes(b"D" * 100)
+        (self.root / "mid").mkdir()
+        (self.root / "mid" / "b.txt").write_bytes(b"D" * 100)
+        (self.root / "z.txt").write_bytes(b"D" * 100)
+        (self.root / "ab").mkdir()
+        (self.root / "ab" / "f.bin").write_bytes(b"E" * 50)
+        (self.root / "ac").mkdir()
+        (self.root / "ac" / "f.bin").write_bytes(b"E" * 50)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def run_cli(self, *args, env_extra=None):
+        env = dict(os.environ)
+        env.update(env_extra or {})
+        return subprocess.run(
+            [sys.executable, str(SCRIPT), str(self.root), *args],
+            capture_output=True, text=True, env=env)
+
+    def _group_d(self):
+        groups, *_ = fd.find_duplicates(self.root)
+        for group in groups:
+            if any(p.name == "z.txt" for p in group):
+                return group
+        raise AssertionError("group D not found")
+
+    def test_choose_keeper_shortest_not_first(self):
+        group = self._group_d()
+        self.assertEqual(fd.choose_keeper(group, "first"),
+                         self.root / "aaaaaaaaaaaaaaaaaaaa" / "long.txt")
+        self.assertEqual(fd.choose_keeper(group, "shortest-path"),
+                         self.root / "z.txt")
+        keeper, reason = fd.keeper_info(group, "shortest-path")
+        self.assertEqual(keeper, self.root / "z.txt")
+        self.assertIn("shortest path", reason)
+        self.assertIn(f"{len(str(keeper))} characters", reason)
+
+    def test_tie_break_is_lexicographic_regardless_of_order(self):
+        ab = self.root / "ab" / "f.bin"
+        ac = self.root / "ac" / "f.bin"
+        self.assertEqual(len(str(ab)), len(str(ac)))
+        self.assertEqual(fd.choose_keeper([ab, ac], "shortest-path"), ab)
+        self.assertEqual(fd.choose_keeper([ac, ab], "shortest-path"), ab)
+
+    def test_unknown_policy_raises(self):
+        with self.assertRaisesRegex(ValueError, "unknown --keep policy"):
+            fd.choose_keeper(self._group_d(), "bogus")
+
+    def test_report_mode_previews_keepers_and_deletes_nothing(self):
+        proc = self.run_cli("--keep", "shortest-path")
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn(f"kept: {self.root / 'z.txt'} (shortest path",
+                      proc.stdout)
+        proc = self.run_cli("--keep", "shortest-path", "--json")
+        self.assertEqual(proc.returncode, 1)
+        payload = json.loads(proc.stdout)
+        by_kept = {g["kept"]: g for g in payload["groups"]}
+        self.assertIn(str(self.root / "z.txt"), by_kept)
+        self.assertEqual(
+            by_kept[str(self.root / "z.txt")]["kept_policy"],
+            "shortest-path")
+        self.assertIn(str(self.root / "ab" / "f.bin"), by_kept)
+        for path in (self.root / "z.txt", self.root / "mid" / "b.txt",
+                     self.root / "ac" / "f.bin"):
+            self.assertTrue(path.exists())
+
+    def test_delete_flag_keeps_shortest(self):
+        proc = self.run_cli("--delete", "--keep-shortest-path")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("(kept: shortest-path)", proc.stdout)
+        self.assertTrue((self.root / "z.txt").exists())
+        self.assertTrue((self.root / "ab" / "f.bin").exists())
+        self.assertFalse((self.root / "mid" / "b.txt").exists())
+        self.assertFalse(
+            (self.root / "aaaaaaaaaaaaaaaaaaaa" / "long.txt").exists())
+        self.assertFalse((self.root / "ac" / "f.bin").exists())
+
+    def test_delete_via_keep_policy_and_trash(self):
+        home = tempfile.TemporaryDirectory()
+        proc = self.run_cli("--delete", "--keep", "shortest-path",
+                            "--trash", env_extra={"HOME": home.name})
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertTrue((self.root / "z.txt").exists())
+        self.assertTrue((self.root / "ab" / "f.bin").exists())
+        self.assertFalse((self.root / "mid" / "b.txt").exists())
+        trash_files = list(
+            (Path(home.name) / ".local" / "share" / "Trash"
+             / "files").iterdir())
+        self.assertEqual(len(trash_files), 3)  # long.txt, b.txt, ac/f.bin
+        home.cleanup()
+
+    def test_dry_run_pretty_json_preview(self):
+        proc = self.run_cli("--delete", "--keep-shortest-path",
+                            "--dry-run", "--report-json-pretty")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        payload = json.loads(proc.stdout)
+        self.assertTrue(payload["dry_run"])
+        self.assertEqual(payload["kept_policy"], "shortest-path")
+        self.assertEqual(payload["would_remove"], 3)
+        self.assertIn(str(self.root / "z.txt"), payload["kept_files"])
+        self.assertNotIn(str(self.root / "z.txt"), payload["files"])
+        for path in (self.root / "z.txt", self.root / "mid" / "b.txt",
+                     self.root / "ac" / "f.bin"):
+            self.assertTrue(path.exists())
+
+    def test_flag_conflicts_are_usage_errors(self):
+        cases = [
+            (("--keep-shortest-path",), "requires --delete"),
+            (("--delete", "--keep-shortest-path", "--keep", "first"),
+             "cannot be combined with --keep"),
+            (("--delete", "--keep-shortest-path", "--keep-oldest"),
+             "cannot be used together"),
+            (("--delete", "--keep-shortest-path", "--keep-newest"),
+             "cannot be used together"),
+        ]
+        for args, message in cases:
+            with self.subTest(args=args):
+                proc = self.run_cli(*args)
+                self.assertEqual(proc.returncode, 2)
+                self.assertIn(message, proc.stderr)
+                self.assertNotIn("Traceback", proc.stderr)
+        # Nothing was deleted by any refused run.
+        self.assertTrue((self.root / "mid" / "b.txt").exists())
+        self.assertTrue((self.root / "ac" / "f.bin").exists())
+
+    def test_shortest_gone_or_replaced_next_shortest_survives(self):
+        # Deleted shortest: mid/b.txt is next shortest and must
+        # survive; only the long copy is removed.
+        group = self._group_d()
+        (self.root / "z.txt").unlink()
+        self.assertEqual(fd.choose_keeper(group, "shortest-path"),
+                         self.root / "mid" / "b.txt")
+        removed, freed, _ = fd.remove_extras([group], "shortest-path")
+        self.assertEqual((removed, freed), (1, 100))
+        self.assertTrue((self.root / "mid" / "b.txt").exists())
+
+    def test_shortest_replaced_by_dir_or_symlink_never_keeper(self):
+        for kind in ("dir", "symlink"):
+            with self.subTest(kind=kind):
+                group = self._group_d()
+                (self.root / "z.txt").unlink()
+                if kind == "dir":
+                    (self.root / "z.txt").mkdir()
+                else:
+                    (self.root / "z.txt").symlink_to(
+                        self.root / "mid" / "b.txt")
+                self.assertEqual(
+                    fd.choose_keeper(group, "shortest-path"),
+                    self.root / "mid" / "b.txt")
+                removed, freed, _ = fd.remove_extras(
+                    [group], "shortest-path")
+                # Only the long copy goes; the last real copy and
+                # the replacement itself stay.
+                self.assertEqual((removed, freed), (1, 100))
+                self.assertTrue((self.root / "mid" / "b.txt").exists())
+                self.assertTrue(os.path.lexists(self.root / "z.txt"))
+                # Restore the fixture for the next subTest.
+                if kind == "dir":
+                    (self.root / "z.txt").rmdir()
+                else:
+                    (self.root / "z.txt").unlink()
+                (self.root / "z.txt").write_bytes(b"D" * 100)
+                long_path = (self.root / "aaaaaaaaaaaaaaaaaaaa"
+                             / "long.txt")
+                if not long_path.exists():
+                    long_path.write_bytes(b"D" * 100)
+
+    def test_all_members_gone_is_noop(self):
+        group = self._group_d()
+        for path in group:
+            path.unlink()
+        self.assertEqual(fd.remove_extras([group], "shortest-path"),
+                         (0, 0, 0))
+
+
+class ReportJsonPrettyTests(unittest.TestCase):
+    """--report-json-pretty (v1.15.0): pretty-printed JSON with
+    2-space indent and sorted keys; implies --json, composes with
+    it, and formats --delete/--dry-run summaries too. The payload
+    is identical to --json; plain --json is unchanged."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        build_fixture(self.root)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def run_cli(self, *args):
+        return subprocess.run(
+            [sys.executable, str(SCRIPT), str(self.root), *args],
+            capture_output=True, text=True)
+
+    @staticmethod
+    def _top_keys(text):
+        pairs = json.loads(text, object_pairs_hook=lambda p: p)
+        return [key for key, _value in pairs]
+
+    def test_pretty_alone_implies_json_sorted_indent2(self):
+        proc = self.run_cli("--report-json-pretty")
+        self.assertEqual(proc.returncode, 1)  # duplicates, report mode
+        payload = json.loads(proc.stdout)
+        self.assertEqual(payload["total_wasted_bytes"], 1200)
+        keys = self._top_keys(proc.stdout)
+        self.assertEqual(keys, sorted(keys))
+        self.assertTrue(proc.stdout.startswith('{\n  "groups"'))
+        # Nested group keys are sorted too.
+        group_pairs = json.loads(
+            proc.stdout, object_pairs_hook=lambda p: p)
+        groups = dict(group_pairs)["groups"]
+        group_keys = [key for key, _ in groups[0]]
+        self.assertEqual(group_keys, sorted(group_keys))
+
+    def test_same_payload_as_json_and_composes_with_json(self):
+        pretty = self.run_cli("--report-json-pretty")
+        plain = self.run_cli("--json")
+        both = self.run_cli("--json", "--report-json-pretty")
+        self.assertEqual(json.loads(pretty.stdout),
+                         json.loads(plain.stdout))
+        self.assertEqual(both.stdout, pretty.stdout)
+        # Plain --json keeps its documented key order (root first),
+        # so the two text forms really do differ.
+        self.assertEqual(self._top_keys(plain.stdout)[0], "root")
+        self.assertNotEqual(pretty.stdout, plain.stdout)
+
+    def test_report_json_pretty_parameter(self):
+        groups, scanned, *_ = fd.find_duplicates(self.root)
+        pretty = fd.report_json(groups, scanned, self.root, pretty=True)
+        self.assertEqual(self._top_keys(pretty),
+                         sorted(self._top_keys(pretty)))
+        default = fd.report_json(groups, scanned, self.root)
+        self.assertEqual(self._top_keys(default)[0], "root")
+        self.assertEqual(json.loads(pretty), json.loads(default))
+
+    def test_delete_and_dry_run_summaries_are_pretty(self):
+        proc = self.run_cli("--delete", "--keep", "first",
+                            "--dry-run", "--report-json-pretty")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        payload = json.loads(proc.stdout)
+        self.assertTrue(payload["dry_run"])
+        self.assertEqual(payload["would_remove"], 4)
+        self.assertEqual(self._top_keys(proc.stdout),
+                         sorted(self._top_keys(proc.stdout)))
+        self.assertTrue((self.root / "a2.txt").exists())
+        proc = self.run_cli("--delete", "--keep", "first",
+                            "--report-json-pretty")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        payload = json.loads(proc.stdout)
+        self.assertEqual(payload["removed"], 4)
+        self.assertEqual(self._top_keys(proc.stdout),
+                         sorted(self._top_keys(proc.stdout)))
+        self.assertTrue((self.root / "a1.txt").exists())
+        self.assertFalse((self.root / "a2.txt").exists())
+
+    def test_no_duplicates_pretty_exit_0(self):
+        for name in ("a2.txt", "a3.txt", "b2.bin", "e2.txt"):
+            (self.root / name).unlink()
+        proc = self.run_cli("--report-json-pretty")
+        self.assertEqual(proc.returncode, 0)
+        self.assertEqual(json.loads(proc.stdout)["groups"], [])
+
+
+class ReplacedExtraTests(unittest.TestCase):
+    """Regression (v1.15.0 fix): an extra replaced after the scan by
+    a symlink or a non-regular file used to be unlinked/trashed by
+    remove_extras and counted as freed at the symlink *target's*
+    size (plan_removal previewed the same fiction). The scan never
+    groups symlinks/non-regular files, so such a path is not a
+    duplicate copy any more and must be left in place."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        for name in ("a.txt", "b.txt", "c.txt"):
+            (self.root / name).write_bytes(b"D" * 100)
+        groups, *_ = fd.find_duplicates(self.root)
+        self.assertEqual(len(groups), 1)
+        self.group = groups[0]
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_symlink_and_fifo_extras_are_skipped_not_counted(self):
+        outside = self.root / "outside.bin"
+        outside.write_bytes(b"X" * 5000)
+        (self.root / "b.txt").unlink()
+        (self.root / "b.txt").symlink_to(outside)
+        (self.root / "c.txt").unlink()
+        if hasattr(os, "mkfifo"):
+            os.mkfifo(self.root / "c.txt")
+        else:
+            (self.root / "c.txt").mkdir()
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            extras, freed, trashed = fd.plan_removal(
+                [self.group], "first")
+            removed, freed_r, trashed_r = fd.remove_extras(
+                [self.group], "first")
+        self.assertEqual((extras, freed, trashed), ([], 0, 0))
+        self.assertEqual((removed, freed_r, trashed_r), (0, 0, 0))
+        self.assertIn("replaced by a symlink", err.getvalue())
+        self.assertTrue((self.root / "a.txt").exists())  # keeper
+        self.assertTrue((self.root / "b.txt").is_symlink())
+        self.assertEqual(outside.stat().st_size, 5000)  # target intact
+        self.assertTrue(os.path.lexists(self.root / "c.txt"))
+
+    def test_directory_extra_is_skipped(self):
+        (self.root / "b.txt").unlink()
+        (self.root / "b.txt").mkdir()
+        (self.root / "b.txt" / "inner.txt").write_bytes(b"keep me")
+        with contextlib.redirect_stderr(io.StringIO()):
+            removed, freed, _ = fd.remove_extras([self.group], "first")
+        # c.txt (a real extra) is removed; the directory is not.
+        self.assertEqual((removed, freed), (1, 100))
+        self.assertTrue((self.root / "b.txt" / "inner.txt").exists())
+        self.assertTrue((self.root / "a.txt").exists())
+        self.assertFalse((self.root / "c.txt").exists())
+
+    def test_symlink_extra_is_not_trashed_either(self):
+        (self.root / "b.txt").unlink()
+        (self.root / "b.txt").symlink_to(self.root / "a.txt")
+        # Isolate the trash (freedesktop fallback + temp HOME), like
+        # TrashAccountingTests, so the real trash is never touched.
+        saved_send2trash, fd.send2trash = fd.send2trash, None
+        home = tempfile.TemporaryDirectory()
+        saved_home = os.environ.get("HOME")
+        os.environ["HOME"] = home.name
+        try:
+            with contextlib.redirect_stderr(io.StringIO()):
+                removed, freed, trashed = fd.remove_extras(
+                    [self.group], "first", trash=True)
+        finally:
+            fd.send2trash = saved_send2trash
+            if saved_home is None:
+                os.environ.pop("HOME", None)
+            else:
+                os.environ["HOME"] = saved_home
+            home.cleanup()
+        # Only c.txt is trashed (100 B held, 0 freed); the symlink
+        # stays and contributes nothing.
+        self.assertEqual((removed, freed, trashed), (1, 0, 100))
+        self.assertTrue((self.root / "b.txt").is_symlink())
+        self.assertTrue((self.root / "a.txt").exists())
+
+    def test_normal_extras_still_removed(self):
+        removed, freed, trashed = fd.remove_extras(
+            [self.group], "first")
+        self.assertEqual((removed, freed, trashed), (2, 200, 0))
+        self.assertTrue((self.root / "a.txt").exists())
 
 
 if __name__ == "__main__":

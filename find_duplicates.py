@@ -24,6 +24,8 @@ Usage:
     python find_duplicates.py PATH --same-name
     python find_duplicates.py PATH --similar-name
     python find_duplicates.py PATH --report-html report.html
+    python find_duplicates.py PATH --delete --keep-shortest-path
+    python find_duplicates.py PATH --report-json-pretty
 
 SIZE accepts plain bytes (1024) or a suffix: B, KB, MB, GB, TB
 (e.g. 1KB = 1024 bytes, 2.5MB = 2621440 bytes).
@@ -86,6 +88,23 @@ refused with exit 2 instead of truncating that copy. It composes
 with --json, --csv (a different file), --similar-name and
 --delete/--dry-run (statuses then record what the run did).
 
+--keep-shortest-path keeps, in each group, the surviving copy with
+the shortest path string (character count; ties broken
+lexicographically, so the choice is deterministic), deleting or
+trashing the rest. It is shorthand for --keep shortest-path, needs
+--delete like --keep-oldest/--keep-newest, and cannot be combined
+with --keep or the other keep flags; --keep shortest-path on its
+own (report mode) previews its keepers. A member that vanished or
+was replaced by a directory/symlink since the scan can never be
+the keeper, so a group never loses its last real copy.
+
+--report-json-pretty prints the JSON report pretty-printed with
+2-space indent and sorted (stable) keys, so diffs of saved
+reports are meaningful. It implies --json (the flag alone is
+enough), composes with --json (same output), and also formats
+the --delete / --dry-run JSON summaries. Plain --json keeps its
+existing format (2-space indent, documented key order).
+
 Content is compared with SHA-256 by default (--hash-algo). The other
 choices (md5, sha1, blake2b) trade strength for speed on very large
 scans: md5 is the fastest and is fine here because files are grouped
@@ -121,7 +140,9 @@ try:
 except ImportError:  # optional dependency; fallback below handles it
     send2trash = None
 
-__version__ = "1.14.0"
+__version__ = "1.15.0"
+
+KEEP_POLICIES = ("first", "newest", "oldest", "shortest-path")
 
 CHUNK_SIZE = 1024 * 1024  # 1 MiB read chunks
 
@@ -732,32 +753,12 @@ def _similar_section_lines(similar_groups, fmt) -> list[str]:
     return lines
 
 
-def choose_keeper(group: list[Path], keep: str) -> Path:
-    """Pick the one file in a group that survives a --delete run.
-
-    Members that disappeared between the scan and the delete run
-    (deleted by another process, or by an earlier --delete step) are
-    ignored instead of crashing the run. A member replaced by a
-    directory or a symlink counts as disappeared too: it exists, so
-    the old exists()-only check happily picked it as the keeper and
-    remove_extras then deleted every real remaining copy, leaving a
-    directory (or a link to somewhere else) as the group's only
-    "survivor". Only a regular, non-symlink file can be the keeper: for 'newest'/'oldest' the
-    old code statted every member blindly, so one deleted copy made
-    the whole run die with a FileNotFoundError traceback; and for
-    'first' the old code returned group[0] even when it was gone, so
-    no surviving file matched the keeper and remove_extras deleted
-    every remaining copy of the group. Only when no member survives
-    at all is group[0] returned, and then remove_extras finds nothing
-    left to delete.
-    """
-    if keep == "first":
-        # Groups are sorted by path; the first surviving member wins.
-        for path in group:
-            if not path.is_symlink() and path.is_file():
-                return path
-        return group[0]
-    statted: list[tuple[Path, float]] = []
+def _surviving_copies(group: list[Path]) -> list[tuple[Path, float]]:
+    """(path, mtime) for members that are still regular, non-symlink
+    files, in group order. A member deleted since the scan, or
+    replaced by a directory/symlink/FIFO/..., is not a surviving
+    copy and is left out (see choose_keeper)."""
+    survivors: list[tuple[Path, float]] = []
     for path in group:
         if path.is_symlink():
             continue  # replaced by a symlink; not a surviving copy
@@ -767,14 +768,44 @@ def choose_keeper(group: list[Path], keep: str) -> Path:
             continue  # member deleted mid-run; ignore it
         if not stat.S_ISREG(st.st_mode):
             continue  # replaced by a directory/FIFO/...; not a copy
-        statted.append((path, st.st_mtime))
-    if not statted:
+        survivors.append((path, st.st_mtime))
+    return survivors
+
+
+def choose_keeper(group: list[Path], keep: str) -> Path:
+    """Pick the one file in a group that survives a --delete run.
+
+    Policies: 'first' (first surviving member in group order, i.e.
+    alphabetically first for scanned groups), 'newest' / 'oldest'
+    (latest / earliest mtime), and 'shortest-path' (shortest path
+    string, in characters; ties broken lexicographically so the
+    choice is deterministic regardless of group order).
+
+    Members that disappeared between the scan and the delete run
+    (deleted by another process, or by an earlier --delete step) are
+    ignored instead of crashing the run. A member replaced by a
+    directory or a symlink counts as disappeared too: it exists, so
+    the old exists()-only check happily picked it as the keeper and
+    remove_extras then deleted every real remaining copy, leaving a
+    directory (or a link to somewhere else) as the group's only
+    "survivor". Only a regular, non-symlink file can be the keeper,
+    under every policy. Only when no member survives at all is
+    group[0] returned, and then remove_extras finds no real copy
+    left to delete. An unknown policy raises ValueError.
+    """
+    if keep not in KEEP_POLICIES:
+        raise ValueError(f"unknown --keep policy: {keep!r}")
+    survivors = _surviving_copies(group)
+    if not survivors:
         return group[0]
+    if keep == "first":
+        return survivors[0][0]
+    if keep == "shortest-path":
+        return min((path for path, _mtime in survivors),
+                   key=lambda path: (len(str(path)), str(path)))
     if keep == "newest":
-        return max(statted, key=lambda item: item[1])[0]
-    if keep == "oldest":
-        return min(statted, key=lambda item: item[1])[0]
-    raise ValueError(f"unknown --keep policy: {keep!r}")
+        return max(survivors, key=lambda item: item[1])[0]
+    return min(survivors, key=lambda item: item[1])[0]  # oldest
 
 
 def keeper_info(group: list[Path], keep: str) -> tuple[Path, str]:
@@ -782,16 +813,20 @@ def keeper_info(group: list[Path], keep: str) -> tuple[Path, str]:
 
     The keeper is the file choose_keeper() picks; the reason says why
     it survived, so reports can show which copy is kept and why:
-    "first path alphabetically" for 'first', or "newest/oldest by
-    modification time (YYYY-MM-DDTHH:MM:SS)" with the keeper's local
-    mtime for the time-based policies. A keeper that vanished between
-    the scan and now (choose_keeper falls back to group[0] when no
-    member survives) still gets a reason, without a timestamp it
-    cannot supply.
+    "first path alphabetically" for 'first', "shortest path (N
+    characters, lexicographic tie-break)" for 'shortest-path', or
+    "newest/oldest by modification time (YYYY-MM-DDTHH:MM:SS)" with
+    the keeper's local mtime for the time-based policies. A keeper
+    that vanished between the scan and now (choose_keeper falls
+    back to group[0] when no member survives) still gets a reason,
+    without a timestamp it cannot supply.
     """
     keeper = choose_keeper(group, keep)
     if keep == "first":
         return keeper, "first path alphabetically"
+    if keep == "shortest-path":
+        return keeper, (f"shortest path ({len(str(keeper))} characters, "
+                        f"lexicographic tie-break)")
     try:
         mtime = keeper.stat().st_mtime
     except OSError:
@@ -868,6 +903,35 @@ def move_to_trash(path: Path) -> bool:
     return True
 
 
+def _extra_size(path: Path) -> int | None:
+    """Size of a to-be-removed extra, or None if it must be skipped.
+
+    Only a regular, non-symlink file may be removed. The scan never
+    groups symlinks or non-regular files, so one sitting at an
+    extra's path was put there after the scan (the copy was
+    replaced): the old code statted through the symlink, unlinked
+    the link (or a FIFO/socket) itself, and counted the *target's*
+    size as freed/trashed bytes that were never freed. Such a path
+    is now warned about and left in place, exactly like a vanished
+    one. Used by remove_extras and plan_removal so the --dry-run
+    preview and the real run agree.
+    """
+    if path.is_symlink():
+        print(f"warning: skipping {path}: replaced by a symlink "
+              f"since the scan, not a duplicate copy", file=sys.stderr)
+        return None
+    try:
+        st = path.stat()
+    except OSError as exc:
+        print(f"warning: cannot stat {path}: {exc}", file=sys.stderr)
+        return None
+    if not stat.S_ISREG(st.st_mode):
+        print(f"warning: skipping {path}: no longer a regular file "
+              f"since the scan, not a duplicate copy", file=sys.stderr)
+        return None
+    return st.st_size
+
+
 def remove_extras(groups: list[list[Path]], keep: str,
                   trash: bool = False) -> tuple[int, int, int]:
     """Remove every file in each group except the keeper.
@@ -894,10 +958,8 @@ def remove_extras(groups: list[list[Path]], keep: str,
         for path in group:
             if path == keeper:
                 continue
-            try:
-                size = path.stat().st_size
-            except OSError as exc:
-                print(f"warning: cannot stat {path}: {exc}", file=sys.stderr)
+            size = _extra_size(path)
+            if size is None:
                 continue
             if trash:
                 if not move_to_trash(path):
@@ -922,7 +984,8 @@ def plan_removal(groups: list[list[Path]], keep: str,
     Returns (extras, freed_bytes, trashed_bytes): extras is the list of
     paths that would be removed; with trash=True they count as trashed
     instead of freed, exactly like remove_extras(). A file that
-    vanished between the scan and now is warned about and left out,
+    vanished between the scan and now, or was replaced by a
+    symlink / non-regular file, is warned about and left out,
     mirroring remove_extras() skipping it. Used by --dry-run.
     """
     extras: list[Path] = []
@@ -933,10 +996,8 @@ def plan_removal(groups: list[list[Path]], keep: str,
         for path in group:
             if path == keeper:
                 continue
-            try:
-                size = path.stat().st_size
-            except OSError as exc:
-                print(f"warning: cannot stat {path}: {exc}", file=sys.stderr)
+            size = _extra_size(path)
+            if size is None:
                 continue
             extras.append(path)
             if trash:
@@ -1159,7 +1220,13 @@ def report_json(groups: list[list[Path]], scanned: int, root: Path,
                 older_than: float | None = None,
                 same_name: bool = False,
                 similar_groups=None,
-                similar_name: bool = False) -> str:
+                similar_name: bool = False,
+                pretty: bool = False) -> str:
+    """JSON report. With pretty=True (--report-json-pretty) the
+    output is pretty-printed with 2-space indent and sorted keys,
+    so saved reports diff cleanly; the default keeps the existing
+    2-space indent in documented key order. The payload is the
+    same either way."""
     json_groups = []
     for group in groups:
         keeper, reason = keeper_info(group, keep)
@@ -1205,7 +1272,14 @@ def report_json(groups: list[list[Path]], scanned: int, root: Path,
         "total_duplicate_bytes_human": format_bytes(
             sum(total_bytes(g) for g in groups)),
     }
-    return json.dumps(payload, indent=2) + "\n"
+    return _json_dumps(payload, pretty=pretty) + "\n"
+
+
+def _json_dumps(payload, pretty: bool = False) -> str:
+    """json.dumps for stdout reports: always 2-space indent;
+    pretty=True additionally sorts keys (stable output for
+    --report-json-pretty)."""
+    return json.dumps(payload, indent=2, sort_keys=pretty)
 
 
 CSV_COLUMNS = ["group_id", "path", "size_bytes", "hash", "status"]
@@ -1636,7 +1710,18 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--json", action="store_true",
-        help="print the report as JSON instead of human-readable text",
+        help="print the report as JSON instead of human-readable text "
+             "(2-space indent, documented key order; see "
+             "--report-json-pretty for sorted keys)",
+    )
+    parser.add_argument(
+        "--report-json-pretty", action="store_true",
+        help="print the report as pretty-printed JSON: 2-space "
+             "indent and sorted (stable) keys, so saved reports "
+             "diff cleanly. Implies --json (this flag alone is "
+             "enough) and composes with it (same output); the "
+             "--delete / --dry-run JSON summaries are formatted "
+             "the same way. The payload is identical to --json.",
     )
     parser.add_argument(
         "--human-readable", "-H", action="store_true",
@@ -1677,7 +1762,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--delete", action="store_true",
         help="DANGER: delete all but one file per duplicate group. "
-             "Requires --keep. Without this flag nothing is deleted.",
+             "Requires --keep (or --keep-oldest / --keep-newest / "
+             "--keep-shortest-path). Without this flag nothing is "
+             "deleted.",
     )
     parser.add_argument(
         "--dry-run", action="store_true",
@@ -1704,27 +1791,39 @@ def build_parser() -> argparse.ArgumentParser:
              "Requires --delete.",
     )
     parser.add_argument(
-        "--keep", choices=["first", "newest", "oldest"], default=None,
+        "--keep", choices=list(KEEP_POLICIES), default=None,
         metavar="POLICY",
         help="which copy survives a --delete run: 'first' (alphabetically "
-             "first path, the default), 'newest' (latest mtime) or "
-             "'oldest' (earliest mtime). The --keep-oldest / --keep-newest "
-             "flags are shorthands for --keep oldest / --keep newest and "
-             "cannot be combined with --keep or with each other.",
+             "first path, the default), 'newest' (latest mtime), "
+             "'oldest' (earliest mtime) or 'shortest-path' (shortest "
+             "path string; ties broken lexicographically). Without "
+             "--delete it previews that policy's keepers in the "
+             "report. The --keep-oldest / --keep-newest / "
+             "--keep-shortest-path flags are shorthands for the "
+             "matching --keep policy and cannot be combined with "
+             "--keep or with each other.",
     )
     parser.add_argument(
         "--keep-oldest", action="store_true",
         help="shorthand for --keep oldest: keep the oldest copy (by "
              "modification time) in each group and delete the rest. "
-             "Requires --delete; cannot be combined with --keep-newest "
-             "or --keep.",
+             "Requires --delete; cannot be combined with --keep-newest, "
+             "--keep-shortest-path or --keep.",
     )
     parser.add_argument(
         "--keep-newest", action="store_true",
         help="shorthand for --keep newest: keep the newest copy (by "
              "modification time) in each group and delete the rest. "
-             "Requires --delete; cannot be combined with --keep-oldest "
-             "or --keep.",
+             "Requires --delete; cannot be combined with --keep-oldest, "
+             "--keep-shortest-path or --keep.",
+    )
+    parser.add_argument(
+        "--keep-shortest-path", action="store_true",
+        help="shorthand for --keep shortest-path: keep the copy with "
+             "the shortest path (character count; ties broken "
+             "lexicographically) in each group and delete the rest. "
+             "Requires --delete; cannot be combined with --keep-oldest, "
+             "--keep-newest or --keep.",
     )
     parser.add_argument(
         "--version", action="version",
@@ -1805,40 +1904,49 @@ def main(argv: list[str] | None = None) -> int:
         print("error: --delete-empty-dirs requires --delete",
               file=sys.stderr)
         return 2
-    if args.keep_oldest and args.keep_newest:
-        print("error: --keep-oldest and --keep-newest cannot be used "
-              "together", file=sys.stderr)
+    keep_flags = [flag for flag, chosen in (
+        ("--keep-oldest", args.keep_oldest),
+        ("--keep-newest", args.keep_newest),
+        ("--keep-shortest-path", args.keep_shortest_path)) if chosen]
+    if len(keep_flags) > 1:
+        print(f"error: {' and '.join(keep_flags)} cannot be used "
+              f"together", file=sys.stderr)
         return 2
-    if (args.keep_oldest or args.keep_newest) and args.keep is not None:
-        print("error: --keep-oldest/--keep-newest cannot be combined "
-              "with --keep", file=sys.stderr)
+    if keep_flags and args.keep is not None:
+        print("error: --keep-oldest/--keep-newest/"
+              "--keep-shortest-path cannot be combined with --keep",
+              file=sys.stderr)
         return 2
-    if (args.keep_oldest or args.keep_newest) and not args.delete:
-        which = "--keep-oldest" if args.keep_oldest else "--keep-newest"
-        print(f"error: {which} requires --delete", file=sys.stderr)
+    if keep_flags and not args.delete:
+        print(f"error: {keep_flags[0]} requires --delete",
+              file=sys.stderr)
         return 2
-    if args.delete and args.keep is None \
-            and not args.keep_oldest and not args.keep_newest:
+    if args.delete and args.keep is None and not keep_flags:
         # The --delete help and the README both say --delete requires
         # --keep, but the old code silently defaulted to 'first' here,
         # so `--delete` with no keep policy at all permanently deleted
         # files under a policy the user never chose. Deletion is the
         # one irreversible action this tool does, so it now refuses
         # instead of guessing which copy survives.
-        print("error: --delete requires --keep, --keep-oldest or "
-              "--keep-newest (choose which copy survives)",
-              file=sys.stderr)
+        print("error: --delete requires --keep, --keep-oldest, "
+              "--keep-newest or --keep-shortest-path "
+              "(choose which copy survives)", file=sys.stderr)
         return 2
 
-    # Effective keeper policy: the flags are shorthands for --keep
-    # oldest / --keep newest; --keep on its own wins when no flag is
-    # given; otherwise the default is 'first'.
+    # Effective keeper policy: the flags are shorthands for the
+    # matching --keep policy; --keep on its own wins when no flag
+    # is given; otherwise the default is 'first'.
     if args.keep_oldest:
         keep = "oldest"
     elif args.keep_newest:
         keep = "newest"
+    elif args.keep_shortest_path:
+        keep = "shortest-path"
     else:
         keep = args.keep or "first"
+    # --report-json-pretty implies --json; both together are the
+    # same pretty output.
+    json_output = args.json or args.report_json_pretty
 
     try:
         (groups, scanned, skipped, skipped_links, skipped_excluded,
@@ -1911,7 +2019,7 @@ def main(argv: list[str] | None = None) -> int:
         return ok
 
     def report():
-        if args.json:
+        if json_output:
             return report_json(
                 groups, scanned, args.path, skipped,
                 skipped_links, skipped_excluded,
@@ -1922,7 +2030,8 @@ def main(argv: list[str] | None = None) -> int:
                 newer_than=args.newer_than, older_than=args.older_than,
                 same_name=args.same_name,
                 similar_groups=similar_groups,
-                similar_name=args.similar_name)
+                similar_name=args.similar_name,
+                pretty=args.report_json_pretty)
         return report_text(
             groups, scanned, args.path, skipped,
             skipped_links, skipped_excluded,
@@ -1952,8 +2061,8 @@ def main(argv: list[str] | None = None) -> int:
                 groups, keep, trash=args.trash)
             removed_dirs = plan_empty_dirs(args.path, extras) \
                 if args.delete_empty_dirs else []
-            if args.json:
-                print(json.dumps({
+            if json_output:
+                print(_json_dumps({
                     "root": str(args.path),
                     "dry_run": True,
                     "would_remove": len(extras),
@@ -1975,7 +2084,7 @@ def main(argv: list[str] | None = None) -> int:
                     "kept_files": [str(k) for k, _ in keepers],
                     "destination": "trash" if args.trash else "permanent",
                     "files": [str(p) for p in extras],
-                }, indent=2))
+                }, pretty=args.report_json_pretty))
             else:
                 verb = "move to trash" if args.trash else "delete"
                 print("DRY RUN — nothing will be deleted.")
@@ -2032,8 +2141,8 @@ def main(argv: list[str] | None = None) -> int:
         removed_dirs = 0
         if args.delete_empty_dirs:
             removed_dirs = remove_empty_dirs(args.path)
-        if args.json:
-            print(json.dumps({
+        if json_output:
+            print(_json_dumps({
                 "root": str(args.path),
                 "removed": removed,
                 "freed_bytes": freed,
@@ -2052,7 +2161,7 @@ def main(argv: list[str] | None = None) -> int:
                     skipped_outside_time_window,
                 "kept_files": [str(k) for k, _ in keepers],
                 "destination": "trash" if args.trash else "permanent",
-            }, indent=2))
+            }, pretty=args.report_json_pretty))
         elif args.trash:
             # Moving to trash frees no space until the trash is emptied.
             print(f"Moved {removed} duplicate file(s) to trash "
@@ -2069,7 +2178,7 @@ def main(argv: list[str] | None = None) -> int:
                      if removed_dirs else ""))
             for keeper, reason in keepers:
                 print(f"  kept: {keeper} ({reason})")
-        if not args.json:
+        if not json_output:
             for line in _similar_section_lines(
                     similar_groups, lambda n: f"{n} byte(s)"):
                 print(line)
