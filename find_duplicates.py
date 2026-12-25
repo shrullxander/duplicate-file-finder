@@ -26,6 +26,9 @@ Usage:
     python find_duplicates.py PATH --report-html report.html
     python find_duplicates.py PATH --delete --keep-shortest-path
     python find_duplicates.py PATH --report-json-pretty
+    python find_duplicates.py PATH --delete --keep-largest
+    python find_duplicates.py PATH --report-csv-pretty
+    python find_duplicates.py PATH --report-csv-pretty report.txt
 
 SIZE accepts plain bytes (1024) or a suffix: B, KB, MB, GB, TB
 (e.g. 1KB = 1024 bytes, 2.5MB = 2621440 bytes).
@@ -98,6 +101,40 @@ own (report mode) previews its keepers. A member that vanished or
 was replaced by a directory/symlink since the scan can never be
 the keeper, so a group never loses its last real copy.
 
+--keep-largest keeps, in each group, the surviving copy with the
+largest allocated on-disk size (st_blocks x 512 where the platform
+reports it). Exact duplicates all have the same logical size by
+definition, so "largest" cannot mean logical size; allocated size
+is the one size that can honestly differ between copies (a sparse
+copy allocates fewer blocks than a fully written one). Ties --
+the common case, when every copy allocates the same -- are broken
+lexicographically by path, so the choice is deterministic. Where
+st_blocks is unavailable (e.g. Windows) allocated size falls back
+to the logical size, every copy ties, and the lexicographic
+tie-break decides. It is shorthand for --keep largest, needs
+--delete like the other keep flags, and cannot be combined with
+--keep or the other keep flags; --keep largest on its own (report
+mode) previews its keepers. A member that vanished or was
+replaced by a directory/symlink since the scan can never be the
+keeper, so a group never loses its last real copy.
+
+--report-csv-pretty prints the --csv rows (group_id, path,
+size_bytes, hash, status) as a human-readable aligned table
+instead of comma-separated lines: columns padded to a common
+width, " | " between them, numeric columns right-aligned, and
+newlines/pipes in paths escaped so one row stays one line. With
+no value it writes the table to stdout instead of the text
+report (redirect it to save it; it cannot be combined with
+--json/--report-json-pretty, which also own stdout -- usage
+error, exit 2). With a FILE value (--report-csv-pretty FILE,
+after PATH) it writes the table to that file like --csv and
+--report-html -- same preflight, duplicate-file collision and
+must-differ-from-the-other-reports guards, statuses recording
+what a --delete/--dry-run did -- and the text/JSON report still
+goes to stdout. In --delete/--dry-run text mode the stdout form
+prints the usual summary first, then the table with the final
+statuses. Exit codes are unchanged.
+
 --report-json-pretty prints the JSON report pretty-printed with
 2-space indent and sorted (stable) keys, so diffs of saved
 reports are meaningful. It implies --json (the flag alone is
@@ -140,9 +177,10 @@ try:
 except ImportError:  # optional dependency; fallback below handles it
     send2trash = None
 
-__version__ = "1.15.0"
+__version__ = "1.16.0"
 
-KEEP_POLICIES = ("first", "newest", "oldest", "shortest-path")
+KEEP_POLICIES = ("first", "newest", "oldest", "shortest-path",
+                 "largest")
 
 CHUNK_SIZE = 1024 * 1024  # 1 MiB read chunks
 
@@ -753,12 +791,24 @@ def _similar_section_lines(similar_groups, fmt) -> list[str]:
     return lines
 
 
-def _surviving_copies(group: list[Path]) -> list[tuple[Path, float]]:
-    """(path, mtime) for members that are still regular, non-symlink
+def _allocated_bytes(st) -> int:
+    """Allocated on-disk bytes for a stat result: st_blocks x 512
+    where the platform reports st_blocks (POSIX), else the logical
+    size. Exact duplicates share a logical size, so allocated size
+    is the only size that can differ between copies (sparse vs
+    fully written); see the 'largest' keep policy."""
+    blocks = getattr(st, "st_blocks", None)
+    if blocks is None:
+        return st.st_size
+    return blocks * 512
+
+
+def _surviving_copies(group: list[Path]):
+    """(path, stat result) for members that are still regular, non-symlink
     files, in group order. A member deleted since the scan, or
     replaced by a directory/symlink/FIFO/..., is not a surviving
     copy and is left out (see choose_keeper)."""
-    survivors: list[tuple[Path, float]] = []
+    survivors = []
     for path in group:
         if path.is_symlink():
             continue  # replaced by a symlink; not a surviving copy
@@ -768,7 +818,7 @@ def _surviving_copies(group: list[Path]) -> list[tuple[Path, float]]:
             continue  # member deleted mid-run; ignore it
         if not stat.S_ISREG(st.st_mode):
             continue  # replaced by a directory/FIFO/...; not a copy
-        survivors.append((path, st.st_mtime))
+        survivors.append((path, st))
     return survivors
 
 
@@ -777,9 +827,13 @@ def choose_keeper(group: list[Path], keep: str) -> Path:
 
     Policies: 'first' (first surviving member in group order, i.e.
     alphabetically first for scanned groups), 'newest' / 'oldest'
-    (latest / earliest mtime), and 'shortest-path' (shortest path
-    string, in characters; ties broken lexicographically so the
-    choice is deterministic regardless of group order).
+    (latest / earliest mtime), 'shortest-path' (shortest path
+    string, in characters; ties broken lexicographically), and
+    'largest' (largest allocated on-disk size -- logical size is
+    identical within an exact-duplicate group, so allocated blocks
+    are the only honest "largest"; ties, the common case, broken
+    lexicographically by path). Both tie-breaks make the choice
+    deterministic regardless of group order.
 
     Members that disappeared between the scan and the delete run
     (deleted by another process, or by an earlier --delete step) are
@@ -801,11 +855,15 @@ def choose_keeper(group: list[Path], keep: str) -> Path:
     if keep == "first":
         return survivors[0][0]
     if keep == "shortest-path":
-        return min((path for path, _mtime in survivors),
+        return min((path for path, _st in survivors),
                    key=lambda path: (len(str(path)), str(path)))
+    if keep == "largest":
+        return min(survivors,
+                   key=lambda item: (-_allocated_bytes(item[1]),
+                                     str(item[0])))[0]
     if keep == "newest":
-        return max(survivors, key=lambda item: item[1])[0]
-    return min(survivors, key=lambda item: item[1])[0]  # oldest
+        return max(survivors, key=lambda item: item[1].st_mtime)[0]
+    return min(survivors, key=lambda item: item[1].st_mtime)[0]  # oldest
 
 
 def keeper_info(group: list[Path], keep: str) -> tuple[Path, str]:
@@ -814,7 +872,10 @@ def keeper_info(group: list[Path], keep: str) -> tuple[Path, str]:
     The keeper is the file choose_keeper() picks; the reason says why
     it survived, so reports can show which copy is kept and why:
     "first path alphabetically" for 'first', "shortest path (N
-    characters, lexicographic tie-break)" for 'shortest-path', or
+    characters, lexicographic tie-break)" for 'shortest-path',
+    "largest allocated size (N byte(s) on disk; logical size is
+    identical for exact duplicates, lexicographic tie-break)" for
+    'largest', or
     "newest/oldest by modification time (YYYY-MM-DDTHH:MM:SS)" with
     the keeper's local mtime for the time-based policies. A keeper
     that vanished between the scan and now (choose_keeper falls
@@ -827,6 +888,23 @@ def keeper_info(group: list[Path], keep: str) -> tuple[Path, str]:
     if keep == "shortest-path":
         return keeper, (f"shortest path ({len(str(keeper))} characters, "
                         f"lexicographic tie-break)")
+    if keep == "largest":
+        try:
+            st = keeper.stat()
+        except OSError:
+            return keeper, ("largest allocated size (file is gone; "
+                            "logical size is identical for exact "
+                            "duplicates, lexicographic tie-break)")
+        if getattr(st, "st_blocks", None) is None:
+            return keeper, (f"largest size ({st.st_size} byte(s); "
+                            f"allocated size unavailable on this "
+                            f"platform and logical size is identical "
+                            f"for exact duplicates, lexicographic "
+                            f"tie-break)")
+        return keeper, (f"largest allocated size "
+                        f"({_allocated_bytes(st)} byte(s) on disk; "
+                        f"logical size is identical for exact "
+                        f"duplicates, lexicographic tie-break)")
     try:
         mtime = keeper.stat().st_mtime
     except OSError:
@@ -1336,6 +1414,58 @@ def write_csv_report(csv_path, rows: list[dict]) -> bool:
     return True
 
 
+def _pretty_cell(value) -> str:
+    """One cell of the aligned --report-csv-pretty table: newlines,
+    carriage returns, tabs and the "|" column separator in a path
+    are escaped visibly, so one duplicate always stays one line
+    and columns stay aligned."""
+    return (str(value).replace("\\", "\\\\")
+            .replace("\r", "\\r").replace("\n", "\\n")
+            .replace("\t", "\\t").replace("|", "\\|"))
+
+
+def render_csv_pretty(rows: list[dict]) -> str:
+    """The --csv rows as a human-readable aligned table
+    (--report-csv-pretty): same columns (group_id, path,
+    size_bytes, hash, status) and same statuses as --csv, but
+    padded to common column widths with " | " between columns
+    and the numeric columns right-aligned, for reading in a
+    terminal instead of parsing. This is a display format, not
+    CSV: paths are escaped (see _pretty_cell), not quoted, so
+    use --csv for machine consumption. An empty report is just
+    the header and separator lines."""
+    table = [CSV_COLUMNS] + [
+        [str(row["group_id"]), _pretty_cell(row["path"]),
+         str(row["size_bytes"]), row["hash"], row["status"]]
+        for row in rows]
+    widths = [max(len(row[i]) for row in table)
+              for i in range(len(CSV_COLUMNS))]
+    right_aligned = {0, 2}  # group_id, size_bytes
+    lines = []
+    for row in table:
+        cells = [cell.rjust(widths[i]) if i in right_aligned
+                 else cell.ljust(widths[i])
+                 for i, cell in enumerate(row)]
+        lines.append(" | ".join(cells).rstrip())
+        if row is table[0]:
+            lines.append("-+-".join("-" * w for w in widths))
+    return "\n".join(lines) + "\n"
+
+
+def write_csv_pretty_report(report_path, rows: list[dict]) -> bool:
+    """Write render_csv_pretty(rows) to *report_path*; True on
+    success, else warn + False (same contract as
+    write_csv_report)."""
+    try:
+        with open(report_path, "w", encoding="utf-8") as f:
+            f.write(render_csv_pretty(rows))
+    except OSError as exc:
+        print(f"error: cannot write pretty CSV report to "
+              f"{report_path}: {exc}", file=sys.stderr)
+        return False
+    return True
+
+
 def report_path_collision(report_path, groups, similar_groups=None):
     """The scanned file *report_path* would overwrite, or None.
 
@@ -1414,6 +1544,14 @@ def report_path_problem(report_path, flag: str = "--csv") -> str | None:
     the duplicates and only then did writing the report fail.
     A symlink loop is refused here too instead of crashing the
     collision check's resolve() with a RuntimeError traceback.
+
+    An existing target that is not a regular file (FIFO, device,
+    socket) is refused too: it used to pass this preflight
+    (exists() and W_OK both hold), so --delete removed the
+    duplicates first and only then did opening the report block
+    forever on a FIFO with no reader, discard the report into
+    /dev/null, or fail on /dev/full -- an error, or a hang, over
+    a deletion that had already happened.
     """
     target = Path(report_path)
     if target.is_dir():
@@ -1428,6 +1566,16 @@ def report_path_problem(report_path, flag: str = "--csv") -> str | None:
         if effective.is_dir():
             return f"{flag} path {report_path} is a directory"
     if effective.exists():
+        try:
+            effective_st = effective.stat()
+        except OSError as exc:
+            return (f"{flag} path {report_path} cannot be written: "
+                    f"{exc}")
+        if not stat.S_ISREG(effective_st.st_mode):
+            return (f"{flag} path {report_path} is not a regular "
+                    f"file (a FIFO, device or socket report target "
+                    f"would block, discard the report, or fail "
+                    f"after a --delete run)")
         if not os.access(effective, os.W_OK):
             return f"{flag} path {report_path} is not writable"
         return None
@@ -1597,6 +1745,12 @@ def write_html_report(html_path, text: str) -> bool:
     return True
 
 
+# --report-csv-pretty with no FILE value: the aligned table goes
+# to stdout. A distinct sentinel (not None / "") so "flag absent",
+# "flag alone" and "flag with a file" stay three different states.
+_CSV_PRETTY_STDOUT = object()
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Find duplicate files by content (SHA-256) and report "
@@ -1744,6 +1898,23 @@ def build_parser() -> argparse.ArgumentParser:
              "so only use it when you need the export.",
     )
     parser.add_argument(
+        "--report-csv-pretty", nargs="?", const=_CSV_PRETTY_STDOUT,
+        default=None, metavar="FILE",
+        help="the --csv rows (group_id, path, size_bytes, hash, "
+             "status) as a human-readable aligned table instead of "
+             "comma-separated lines. With no FILE (put the flag "
+             "after PATH) the table goes to stdout instead of the "
+             "text report -- redirect it to save it; it cannot be "
+             "combined with --json/--report-json-pretty (both own "
+             "stdout). With a FILE it writes the table there like "
+             "--csv/--report-html (same preflight and collision "
+             "guards, must differ from the --csv/--report-html "
+             "files) and the text/JSON report still goes to "
+             "stdout. Statuses match --csv, including after "
+             "--delete/--dry-run. Display format only; use --csv "
+             "for machine consumption.",
+    )
+    parser.add_argument(
         "--report-html", default=None, metavar="FILE",
         help="also write a standalone HTML report to FILE (inline "
              "CSS, no external assets or JavaScript, paths "
@@ -1763,7 +1934,8 @@ def build_parser() -> argparse.ArgumentParser:
         "--delete", action="store_true",
         help="DANGER: delete all but one file per duplicate group. "
              "Requires --keep (or --keep-oldest / --keep-newest / "
-             "--keep-shortest-path). Without this flag nothing is "
+             "--keep-shortest-path / --keep-largest). Without this "
+             "flag nothing is "
              "deleted.",
     )
     parser.add_argument(
@@ -1795,27 +1967,30 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="POLICY",
         help="which copy survives a --delete run: 'first' (alphabetically "
              "first path, the default), 'newest' (latest mtime), "
-             "'oldest' (earliest mtime) or 'shortest-path' (shortest "
-             "path string; ties broken lexicographically). Without "
-             "--delete it previews that policy's keepers in the "
-             "report. The --keep-oldest / --keep-newest / "
-             "--keep-shortest-path flags are shorthands for the "
-             "matching --keep policy and cannot be combined with "
-             "--keep or with each other.",
+             "'oldest' (earliest mtime), 'shortest-path' (shortest "
+             "path string; ties broken lexicographically) or "
+             "'largest' (largest allocated on-disk size -- logical "
+             "size is identical for exact duplicates; ties broken "
+             "lexicographically). Without --delete it previews "
+             "that policy's keepers in the report. The "
+             "--keep-oldest / --keep-newest / "
+             "--keep-shortest-path / --keep-largest flags are "
+             "shorthands for the matching --keep policy and cannot "
+             "be combined with --keep or with each other.",
     )
     parser.add_argument(
         "--keep-oldest", action="store_true",
         help="shorthand for --keep oldest: keep the oldest copy (by "
              "modification time) in each group and delete the rest. "
              "Requires --delete; cannot be combined with --keep-newest, "
-             "--keep-shortest-path or --keep.",
+             "--keep-shortest-path, --keep-largest or --keep.",
     )
     parser.add_argument(
         "--keep-newest", action="store_true",
         help="shorthand for --keep newest: keep the newest copy (by "
              "modification time) in each group and delete the rest. "
              "Requires --delete; cannot be combined with --keep-oldest, "
-             "--keep-shortest-path or --keep.",
+             "--keep-shortest-path, --keep-largest or --keep.",
     )
     parser.add_argument(
         "--keep-shortest-path", action="store_true",
@@ -1823,13 +1998,41 @@ def build_parser() -> argparse.ArgumentParser:
              "the shortest path (character count; ties broken "
              "lexicographically) in each group and delete the rest. "
              "Requires --delete; cannot be combined with --keep-oldest, "
-             "--keep-newest or --keep.",
+             "--keep-newest, --keep-largest or --keep.",
+    )
+    parser.add_argument(
+        "--keep-largest", action="store_true",
+        help="shorthand for --keep largest: keep the copy with the "
+             "largest allocated on-disk size (st_blocks x 512) in "
+             "each group and delete the rest. Exact duplicates "
+             "have identical logical size, so allocated size is "
+             "the only size that can differ (sparse vs fully "
+             "written); ties are broken lexicographically by "
+             "path. Requires --delete; cannot be combined with "
+             "--keep-oldest, --keep-newest, --keep-shortest-path "
+             "or --keep.",
     )
     parser.add_argument(
         "--version", action="version",
         version=f"%(prog)s {__version__}",
     )
     return parser
+
+
+def _same_report_target(a, b) -> bool:
+    """True when two report paths name the same file (resolved
+    path, or same device/inode via hard link), so one report
+    would overwrite the other."""
+    try:
+        if Path(a).resolve() == Path(b).resolve():
+            return True
+    except (OSError, RuntimeError):
+        pass
+    try:
+        st_a, st_b = Path(a).stat(), Path(b).stat()
+    except OSError:
+        return False
+    return (st_a.st_dev, st_a.st_ino) == (st_b.st_dev, st_b.st_ino)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1876,23 +2079,34 @@ def main(argv: list[str] | None = None) -> int:
             # deleting, not after a --delete run already happened.
             print(f"error: {problem}", file=sys.stderr)
             return 2
-    if args.csv and args.report_html:
-        try:
-            same_target = (Path(args.csv).resolve()
-                           == Path(args.report_html).resolve())
-        except (OSError, RuntimeError):
-            same_target = False
-        if not same_target:
-            try:
-                a, b = Path(args.csv).stat(), Path(args.report_html).stat()
-                same_target = (a.st_dev, a.st_ino) == (b.st_dev, b.st_ino)
-            except OSError:
-                pass
-        if same_target:
-            print("error: --csv and --report-html must be different "
-                  "files (each report would overwrite the other)",
-                  file=sys.stderr)
+    # --report-csv-pretty: no value = aligned table on stdout,
+    # a FILE value = aligned table written there like --csv.
+    csv_pretty_stdout = args.report_csv_pretty is _CSV_PRETTY_STDOUT
+    csv_pretty_file = (None if csv_pretty_stdout
+                       else args.report_csv_pretty)
+    if csv_pretty_stdout and (args.json or args.report_json_pretty):
+        print("error: --report-csv-pretty without a FILE writes "
+              "the table to stdout and cannot be combined with "
+              "--json/--report-json-pretty (both own stdout); "
+              "give --report-csv-pretty a FILE or drop the JSON "
+              "flag", file=sys.stderr)
+        return 2
+    if csv_pretty_file is not None:
+        problem = report_path_problem(csv_pretty_file,
+                                      "--report-csv-pretty")
+        if problem is not None:
+            print(f"error: {problem}", file=sys.stderr)
             return 2
+    report_files = [(flag, path) for flag, path in (
+        ("--csv", args.csv), ("--report-html", args.report_html),
+        ("--report-csv-pretty", csv_pretty_file)) if path]
+    for i, (flag_a, path_a) in enumerate(report_files):
+        for flag_b, path_b in report_files[i + 1:]:
+            if _same_report_target(path_a, path_b):
+                print(f"error: {flag_a} and {flag_b} must be "
+                      f"different files (each report would "
+                      f"overwrite the other)", file=sys.stderr)
+                return 2
     if args.trash and not args.delete:
         print("error: --trash requires --delete", file=sys.stderr)
         return 2
@@ -1907,14 +2121,16 @@ def main(argv: list[str] | None = None) -> int:
     keep_flags = [flag for flag, chosen in (
         ("--keep-oldest", args.keep_oldest),
         ("--keep-newest", args.keep_newest),
-        ("--keep-shortest-path", args.keep_shortest_path)) if chosen]
+        ("--keep-shortest-path", args.keep_shortest_path),
+        ("--keep-largest", args.keep_largest)) if chosen]
     if len(keep_flags) > 1:
         print(f"error: {' and '.join(keep_flags)} cannot be used "
               f"together", file=sys.stderr)
         return 2
     if keep_flags and args.keep is not None:
         print("error: --keep-oldest/--keep-newest/"
-              "--keep-shortest-path cannot be combined with --keep",
+              "--keep-shortest-path/--keep-largest cannot be "
+              "combined with --keep",
               file=sys.stderr)
         return 2
     if keep_flags and not args.delete:
@@ -1929,7 +2145,8 @@ def main(argv: list[str] | None = None) -> int:
         # one irreversible action this tool does, so it now refuses
         # instead of guessing which copy survives.
         print("error: --delete requires --keep, --keep-oldest, "
-              "--keep-newest or --keep-shortest-path "
+              "--keep-newest, --keep-shortest-path or "
+              "--keep-largest "
               "(choose which copy survives)", file=sys.stderr)
         return 2
 
@@ -1942,6 +2159,8 @@ def main(argv: list[str] | None = None) -> int:
         keep = "newest"
     elif args.keep_shortest_path:
         keep = "shortest-path"
+    elif args.keep_largest:
+        keep = "largest"
     else:
         keep = args.keep or "first"
     # --report-json-pretty implies --json; both together are the
@@ -1973,7 +2192,9 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     for flag, report_path in (("--csv", args.csv),
-                              ("--report-html", args.report_html)):
+                              ("--report-html", args.report_html),
+                              ("--report-csv-pretty",
+                               csv_pretty_file)):
         if not report_path:
             continue
         collision = report_path_collision(report_path, groups,
@@ -1994,11 +2215,13 @@ def main(argv: list[str] | None = None) -> int:
     # delete/dry-run branches below only update the status column.
     csv_rows = build_csv_rows(groups, keep, args.hash_algo) \
         if args.csv else None
-    # The HTML report shares the same rows/statuses; build them
-    # even without --csv so hashes survive a --delete run.
+    # The HTML and pretty-CSV reports share the same
+    # rows/statuses; build them even without --csv so hashes
+    # survive a --delete run.
     exact_rows = csv_rows if csv_rows is not None else (
         build_csv_rows(groups, keep, args.hash_algo)
-        if args.report_html else None)
+        if (args.report_html or args.report_csv_pretty is not None)
+        else None)
 
     def write_reports() -> bool:
         ok = True
@@ -2016,7 +2239,21 @@ def main(argv: list[str] | None = None) -> int:
                     min_count=args.min_count,
                     same_name=args.same_name)):
             ok = False
+        if csv_pretty_file is not None and not \
+                write_csv_pretty_report(csv_pretty_file, exact_rows):
+            ok = False
         return ok
+
+    def print_csv_pretty(include_similar: bool = True) -> None:
+        # Stdout form: the aligned table, then any similar-name
+        # section (report only) so that information is not lost
+        # (the --delete/--dry-run summaries print that section
+        # themselves, so they pass include_similar=False).
+        print(render_csv_pretty(exact_rows), end="")
+        if include_similar:
+            for line in _similar_section_lines(
+                    similar_groups, lambda n: f"{n} byte(s)"):
+                print(line)
 
     def report():
         if json_output:
@@ -2045,7 +2282,10 @@ def main(argv: list[str] | None = None) -> int:
     if args.delete:
         if not groups:
             # Similar-name groups alone delete nothing, ever.
-            print(report(), end="")
+            if csv_pretty_stdout:
+                print_csv_pretty()
+            else:
+                print(report(), end="")
             if not write_reports():
                 return 2
             return 0
@@ -2114,6 +2354,9 @@ def main(argv: list[str] | None = None) -> int:
                     if row["status"] == "duplicate":
                         row["status"] = ("would_trash" if args.trash
                                          else "would_delete")
+            if csv_pretty_stdout:
+                # After the summary, with would_delete statuses.
+                print_csv_pretty(include_similar=False)
             if not write_reports():
                 return 2
             return 0
@@ -2182,11 +2425,17 @@ def main(argv: list[str] | None = None) -> int:
             for line in _similar_section_lines(
                     similar_groups, lambda n: f"{n} byte(s)"):
                 print(line)
+        if csv_pretty_stdout:
+            # After the summary, with deleted/trashed statuses.
+            print_csv_pretty(include_similar=False)
         if not write_reports():
             return 2
         return 0
 
-    print(report(), end="")
+    if csv_pretty_stdout:
+        print_csv_pretty()
+    else:
+        print(report(), end="")
     if not write_reports():
         return 2
     return 1 if groups or similar_groups else 0

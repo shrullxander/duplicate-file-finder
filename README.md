@@ -168,6 +168,50 @@ python find_duplicates.py ~/Downloads --report-json-pretty > report.json
 - The payload is identical to `--json` (same fields, same values);
   only key order changes. Plain `--json` is unchanged.
 
+### Pretty CSV table with `--report-csv-pretty`
+
+The `--csv` rows (`group_id`, `path`, `size_bytes`, `hash`, `status`)
+as a human-readable aligned table instead of comma-separated lines —
+columns padded to a common width, ` | ` between them, numeric columns
+right-aligned, and newlines/pipes in paths escaped so one duplicate
+stays one line:
+
+```bash
+# Table to stdout instead of the text report (redirect to save it)
+python find_duplicates.py ~/Downloads --report-csv-pretty
+python find_duplicates.py ~/Downloads --report-csv-pretty > report.txt
+
+# Table to a file; the text/JSON report still goes to stdout
+python find_duplicates.py ~/Downloads --report-csv-pretty report.txt
+python find_duplicates.py ~/Downloads --report-csv-pretty report.txt --json
+```
+
+```
+group_id | path                            | size_bytes | hash     | status
+---------+---------------------------------+------------+----------+----------
+       1 | /home/user/Downloads/photo.jpg  |     917504 | 9f2c...  | kept
+       1 | /home/user/Downloads/backup.jpg |     917504 | 9f2c...  | duplicate
+```
+
+- **No `FILE` = stdout.** The table replaces the text report (a
+  `--similar-name` section still follows it), so it cannot be combined
+  with `--json` / `--report-json-pretty` — both own stdout; that is a
+  usage error (exit 2). Put the flag after `PATH`. In
+  `--delete`/`--dry-run` text mode the usual summary prints first,
+  then the table with the final statuses.
+- **`FILE` = file report**, like `--csv`/`--report-html`: same
+  preflight (unwritable, directory, FIFO/device, broken-symlink and
+  symlink-loop targets refused with exit 2 before scanning or
+  deleting), same refusal when the path *is* a duplicate or
+  similar-name file (also via symlink/hard link), and it must differ
+  from the `--csv` and `--report-html` files. It composes with
+  `--json`, `--csv`, `--report-html`, `--similar-name` and
+  `--delete`/`--dry-run`; statuses match `--csv` (`kept`/`duplicate`,
+  `would_delete`/`would_trash`, `deleted`/`trashed`/`failed`/`gone`).
+- With no duplicates the table is just the header and separator.
+  Exit codes are unchanged. This is a display format — paths are
+  escaped, not CSV-quoted — so use `--csv` for spreadsheets/scripts.
+
 ### Only same-name duplicates (`--same-name`)
 
 By default any two files with identical content are duplicates, whatever
@@ -295,7 +339,10 @@ group_id,path,size_bytes,hash,status
   already vanished before the run).
 - With no duplicates the CSV still written, with just the header row.
   An unwritable `--csv` path (missing parent directory, a directory
-  as the target, a read-only location) is refused with exit 2
+  as the target, a read-only location, or an existing target that is
+  not a regular file — a FIFO would block the write, `/dev/null`
+  would discard the report, `/dev/full` would fail it, all discovered
+  only after `--delete` had already run) is refused with exit 2
   *before* the scan and any `--delete` run — the report is written
   after deletion, so discovering the problem then would report an
   error over a deletion that already happened. The destination a
@@ -372,16 +419,20 @@ python find_duplicates.py ~/Downloads --delete --keep oldest
 
 # Keep the copy with the shortest path (ties broken lexicographically)
 python find_duplicates.py ~/Downloads --delete --keep shortest-path
+
+# Keep the copy with the largest allocated on-disk size (see below)
+python find_duplicates.py ~/Downloads --delete --keep largest
 ```
 
-The `--keep-oldest`, `--keep-newest` and `--keep-shortest-path`
-flags are shorthands for `--keep oldest`, `--keep newest` and
-`--keep shortest-path`:
+The `--keep-oldest`, `--keep-newest`, `--keep-shortest-path` and
+`--keep-largest` flags are shorthands for `--keep oldest`,
+`--keep newest`, `--keep shortest-path` and `--keep largest`:
 
 ```bash
 python find_duplicates.py ~/Downloads --delete --keep-oldest
 python find_duplicates.py ~/Downloads --delete --keep-newest --trash
 python find_duplicates.py ~/Downloads --delete --keep-shortest-path
+python find_duplicates.py ~/Downloads --delete --keep-largest
 ```
 
 `--keep-shortest-path` keeps the surviving copy whose path string is
@@ -391,13 +442,30 @@ so the choice is deterministic. A copy that vanished or was replaced
 by a directory/symlink since the scan can never be the keeper, so a
 group never loses its last real copy.
 
-- The three flags cannot be used together, and none can be combined
+`--keep-largest` needs an honest definition: exact duplicates have
+**identical logical size by definition**, so "largest" cannot mean
+logical size. It keeps the surviving copy with the largest
+**allocated on-disk size** (`st_blocks × 512`) — the one size that
+can really differ between copies, e.g. a sparse copy (holes, few
+blocks allocated) vs a fully written one. Ties are the common case
+(every copy usually allocates the same) and are broken
+lexicographically by path, so the choice is deterministic. Where
+`st_blocks` is unavailable (e.g. Windows) allocated size falls back
+to the logical size, every copy ties, and the lexicographic
+tie-break decides — the report's `kept:` reason says which happened
+(`largest allocated size (102400 byte(s) on disk; logical size is
+identical for exact duplicates, lexicographic tie-break)`). A copy
+that vanished or was replaced by a directory/symlink since the scan
+can never be the keeper, so a group never loses its last real copy.
+
+- The four flags cannot be used together, and none can be combined
   with `--keep` — both are usage errors (exit 2).
-- All three flags require `--delete` (like `--trash` and
+- All four flags require `--delete` (like `--trash` and
   `--dry-run`); without it they are a usage error (exit 2).
 - They compose with `--exclude`, `--min-size`, `--max-size`,
   `--min-count`, `--hash-algo`, `--dry-run`, `--trash`,
-  `--report-json-pretty`, and `--delete-empty-dirs`.
+  `--report-json-pretty`, `--report-csv-pretty`, and
+  `--delete-empty-dirs`.
 
 Before anything is deleted, the report already says which copy would
 survive and why: the text report adds a `kept:` line to every group,
@@ -414,8 +482,9 @@ Group 1: 3 files, 917504 byte(s) each, ...
 
 The `--delete` summary (text and `--json`) lists the same kept files
 (`"kept_files"` in JSON), and `--dry-run` previews them before anything
-is removed. Pass `--keep oldest`, `--keep newest` or
-`--keep shortest-path` in report mode (without `--delete`) to preview
+is removed. Pass `--keep oldest`, `--keep newest`,
+`--keep shortest-path` or `--keep largest` in report mode (without
+`--delete`) to preview
 a different policy's keepers — the report's `kept:` line then reads
 e.g. `kept: /home/user/Downloads/photo.jpg (shortest path (32
 characters, lexicographic tie-break))`, and the JSON group carries
@@ -494,7 +563,7 @@ Deleted 2 duplicate file(s), freed 200 byte(s) (kept: first). Removed 2 empty di
 | ---- | ------- |
 | 0 | No duplicates found (or a `--delete` run completed) |
 | 1 | Duplicates found, or `--similar-name` groups found (report mode only) |
-| 2 | Usage / input error (missing path, not a directory, bad `--min-size` / `--max-size` / `--min-count`, `--csv` / `--report-html` path overwriting a scanned file, `--similar-name` with `--same-name`, conflicting `--keep` / `--keep-oldest` / `--keep-newest` / `--keep-shortest-path`) |
+| 2 | Usage / input error (missing path, not a directory, bad `--min-size` / `--max-size` / `--min-count`, `--csv` / `--report-html` / `--report-csv-pretty` path overwriting a scanned file or not a regular file, `--report-csv-pretty` to stdout with `--json`, `--similar-name` with `--same-name`, conflicting `--keep` / `--keep-oldest` / `--keep-newest` / `--keep-shortest-path` / `--keep-largest`) |
 
 ## Honest limits
 
@@ -535,6 +604,12 @@ Deleted 2 duplicate file(s), freed 200 byte(s) (kept: first). Removed 2 empty di
   encounters them (first in path order wins); do not rely on it for exact
   ties. `--keep shortest-path` compares path-string lengths (not directory
   depth) and breaks ties lexicographically, so it is fully deterministic.
+  `--keep largest` compares allocated on-disk size (`st_blocks × 512`),
+  not logical size (identical within a group); equal allocation — the
+  usual case — also breaks lexicographically. Allocated size depends on
+  the filesystem (sparse files, compression, copy-on-write), so it says
+  how the copy is stored, not that its content is "more complete" —
+  the content is byte-identical either way.
 - **A copy replaced after the scan is left alone.** If a duplicate's path
   has become a symlink, directory, FIFO or other non-regular file by the
   time `--delete` runs, it is warned about and skipped — never unlinked,

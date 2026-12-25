@@ -35,7 +35,14 @@ lexicographic tie-break) and --report-json-pretty (v1.15.0:
 pretty JSON, 2-space indent, sorted keys, implies --json), and
 the replaced-extra fix (v1.15.0): an extra replaced by a symlink
 or non-regular file after the scan used to be unlinked/trashed
-and counted as freed at the symlink target's size.
+and counted as freed at the symlink target's size,
+--keep-largest (v1.16.0: keeper = largest allocated on-disk
+size, since logical size is identical within a group;
+lexicographic tie-break) and --report-csv-pretty (v1.16.0:
+aligned table of the --csv rows, to stdout or a FILE), and the
+report-target fix (v1.16.0): a FIFO/device --csv target passed
+preflight, so --delete ran before the report write blocked,
+was discarded, or failed.
 
 Run:  python -m unittest test_find_duplicates -v
 All fixtures use files of known sizes so the wasted-bytes arithmetic can
@@ -1508,13 +1515,13 @@ class CsvReportTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 2)
         self.assertIn("cannot be written", proc.stderr)
 
-    def test_version_is_1_15_0(self):
-        self.assertEqual(fd.__version__, "1.15.0")
+    def test_version_is_1_16_0(self):
+        self.assertEqual(fd.__version__, "1.16.0")
         proc = subprocess.run(
             [sys.executable, str(SCRIPT), "--version"],
             capture_output=True, text=True)
         self.assertEqual(proc.returncode, 0)
-        self.assertIn("1.15.0", proc.stdout)
+        self.assertIn("1.16.0", proc.stdout)
 
 
 class DeleteRequiresKeepTests(unittest.TestCase):
@@ -2388,7 +2395,7 @@ class HtmlReportTests(unittest.TestCase):
                             "--delete", "--keep", "first")
         self.assertEqual(proc.returncode, 0, proc.stderr)
         text = self.html_path.read_text(encoding="utf-8")
-        self.assertIn("Similar-name groups (report only)", text)
+        self.assertIn("Similar-name groups (report only", text)
         self.assertIn("never auto-deleted", text)
         self.assertIn("photo-copy.jpg", text)
         self.assertTrue((self.root / "photo-copy.jpg").exists())
@@ -2816,6 +2823,387 @@ class ReplacedExtraTests(unittest.TestCase):
             [self.group], "first")
         self.assertEqual((removed, freed, trashed), (2, 200, 0))
         self.assertTrue((self.root / "a.txt").exists())
+
+
+class KeepLargestTests(unittest.TestCase):
+    """--keep-largest (v1.16.0): exact duplicates share a logical
+    size, so the keeper is the surviving copy with the largest
+    allocated on-disk size (st_blocks x 512); ties (the common
+    case) break lexicographically by path. Via the flag
+    (requires --delete) or --keep largest (report previews)."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        # Same content (100000 zero bytes), different allocation:
+        # a_sparse is a hole, z_dense is fully written. Names are
+        # chosen so 'first' and the tie-break would keep the
+        # sparse copy -- only allocated size keeps z_dense.
+        with open(self.root / "a_sparse.bin", "wb") as f:
+            f.seek(99999)
+            f.write(b"\0")
+        (self.root / "z_dense.bin").write_bytes(b"\0" * 100000)
+        # Tie group: identical small copies, equal allocation.
+        (self.root / "m1.txt").write_bytes(b"M" * 100)
+        (self.root / "m2.txt").write_bytes(b"M" * 100)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def run_cli(self, *args, env_extra=None):
+        env = dict(os.environ)
+        env.update(env_extra or {})
+        return subprocess.run(
+            [sys.executable, str(SCRIPT), str(self.root), *args],
+            capture_output=True, text=True, env=env)
+
+    def _group(self, name):
+        groups, *_ = fd.find_duplicates(self.root)
+        for group in groups:
+            if any(p.name == name for p in group):
+                return group
+        raise AssertionError(f"group with {name} not found")
+
+    def test_largest_allocated_beats_first_and_sparse(self):
+        sparse = self.root / "a_sparse.bin"
+        dense = self.root / "z_dense.bin"
+        if not hasattr(sparse.stat(), "st_blocks"):
+            self.skipTest("st_blocks not available")
+        if fd._allocated_bytes(sparse.stat()) >= \
+                fd._allocated_bytes(dense.stat()):
+            self.skipTest("filesystem does not allocate sparsely")
+        group = self._group("a_sparse.bin")
+        self.assertEqual(sparse.stat().st_size,
+                         dense.stat().st_size)  # logical tie
+        self.assertEqual(fd.choose_keeper(group, "first"), sparse)
+        self.assertEqual(fd.choose_keeper(group, "largest"), dense)
+        # Deterministic regardless of group order.
+        self.assertEqual(
+            fd.choose_keeper(list(reversed(group)), "largest"), dense)
+        keeper, reason = fd.keeper_info(group, "largest")
+        self.assertEqual(keeper, dense)
+        self.assertIn("largest allocated size", reason)
+        self.assertIn("logical size is identical", reason)
+        self.assertIn(
+            f"{fd._allocated_bytes(dense.stat())} byte(s) on disk",
+            reason)
+
+    def test_tie_break_is_lexicographic_regardless_of_order(self):
+        m1, m2 = self.root / "m1.txt", self.root / "m2.txt"
+        if fd._allocated_bytes(m1.stat()) != \
+                fd._allocated_bytes(m2.stat()):
+            self.skipTest("tie fixture allocated unequally")
+        self.assertEqual(fd.choose_keeper([m1, m2], "largest"), m1)
+        self.assertEqual(fd.choose_keeper([m2, m1], "largest"), m1)
+
+    def test_allocated_bytes_fallback_without_st_blocks(self):
+        class FakeStat:
+            st_size = 1234
+        self.assertEqual(fd._allocated_bytes(FakeStat()), 1234)
+
+        class FakeBlocks:
+            st_size = 1234
+            st_blocks = 16
+        self.assertEqual(fd._allocated_bytes(FakeBlocks()), 8192)
+
+    def test_report_mode_previews_and_deletes_nothing(self):
+        proc = self.run_cli("--keep", "largest")
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("largest allocated size", proc.stdout)
+        self.assertIn("logical size is identical", proc.stdout)
+        proc = self.run_cli("--keep", "largest", "--json")
+        self.assertEqual(proc.returncode, 1)
+        payload = json.loads(proc.stdout)
+        self.assertTrue(all(g["kept_policy"] == "largest"
+                            for g in payload["groups"]))
+        for name in ("a_sparse.bin", "z_dense.bin", "m2.txt"):
+            self.assertTrue((self.root / name).exists())
+
+    def test_delete_flag_and_dry_run(self):
+        proc = self.run_cli("--delete", "--keep-largest",
+                            "--dry-run", "--report-json-pretty")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        payload = json.loads(proc.stdout)
+        self.assertEqual(payload["kept_policy"], "largest")
+        self.assertEqual(payload["would_remove"], 2)
+        self.assertTrue((self.root / "a_sparse.bin").exists())
+        proc = self.run_cli("--delete", "--keep-largest")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("(kept: largest)", proc.stdout)
+        # Dense copy survives (when allocation differs); the tie
+        # group keeps m1. Sparse may survive only on filesystems
+        # where it allocated as much as the dense copy.
+        survivors = [n for n in ("a_sparse.bin", "z_dense.bin")
+                     if (self.root / n).exists()]
+        self.assertEqual(len(survivors), 1)
+        if hasattr((self.root / survivors[0]).stat(), "st_blocks"):
+            self.assertEqual(survivors, ["z_dense.bin"])
+        self.assertTrue((self.root / "m1.txt").exists())
+        self.assertFalse((self.root / "m2.txt").exists())
+
+    def test_flag_conflicts_are_usage_errors(self):
+        cases = [
+            (("--keep-largest",), "requires --delete"),
+            (("--delete", "--keep-largest", "--keep", "first"),
+             "cannot be combined with --keep"),
+            (("--delete", "--keep-largest", "--keep-oldest"),
+             "cannot be used together"),
+            (("--delete", "--keep-largest", "--keep-newest"),
+             "cannot be used together"),
+            (("--delete", "--keep-largest", "--keep-shortest-path"),
+             "cannot be used together"),
+            (("--delete",), "--keep-largest"),
+        ]
+        for args, message in cases:
+            with self.subTest(args=args):
+                proc = self.run_cli(*args)
+                self.assertEqual(proc.returncode, 2)
+                self.assertIn(message, proc.stderr)
+                self.assertNotIn("Traceback", proc.stderr)
+        for name in ("a_sparse.bin", "z_dense.bin", "m2.txt"):
+            self.assertTrue((self.root / name).exists())
+
+    def test_gone_or_replaced_largest_next_survives(self):
+        group = self._group("m1.txt")
+        (self.root / "m1.txt").unlink()
+        (self.root / "m1.txt").mkdir()  # replaced by a directory
+        self.assertEqual(fd.choose_keeper(group, "largest"),
+                         self.root / "m2.txt")
+        removed, freed, _ = fd.remove_extras([group], "largest")
+        self.assertEqual((removed, freed), (0, 0))
+        self.assertTrue((self.root / "m2.txt").exists())
+        self.assertTrue((self.root / "m1.txt").is_dir())
+
+
+class ReportCsvPrettyTests(unittest.TestCase):
+    """--report-csv-pretty (v1.16.0): the --csv rows as an aligned
+    table. No FILE = stdout instead of the text report (conflicts
+    with --json); FILE = written there with the --csv/--report-html
+    guards, stdout report unchanged. Statuses match --csv."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        build_fixture(self.root)
+        self.out = tempfile.TemporaryDirectory()
+        self.out_root = Path(self.out.name)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+        self.out.cleanup()
+
+    def run_cli(self, *args):
+        return subprocess.run(
+            [sys.executable, str(SCRIPT), str(self.root), *args],
+            capture_output=True, text=True)
+
+    def test_render_aligned_escaped_and_empty(self):
+        rows = [
+            {"group_id": 1, "path": Path("/x/a|b.txt"),
+             "size_bytes": 100, "hash": "abc", "status": "kept"},
+            {"group_id": 10, "path": Path("/longer/pa\nth.txt"),
+             "size_bytes": 5, "hash": "def", "status": "duplicate"},
+        ]
+        text = fd.render_csv_pretty(rows)
+        lines = text.splitlines()
+        self.assertEqual(len(lines), 4)  # newline in path escaped
+        self.assertIn(r"/x/a\|b.txt", text)
+        self.assertIn(r"/longer/pa\nth.txt", text)
+        # Column separators line up on every line.
+        for line in (lines[0], lines[2], lines[3]):
+            self.assertEqual(line.index("|"), lines[0].index("|"))
+        self.assertEqual(lines[1].index("+"), lines[0].index("|"))
+        self.assertIn("       1 |", lines[2])   # numeric right-align
+        self.assertIn("     100 |", lines[2])
+        empty = fd.render_csv_pretty([])
+        self.assertEqual(len(empty.splitlines()), 2)
+        self.assertTrue(empty.startswith("group_id | path"))
+
+    def test_stdout_form_report_mode(self):
+        proc = self.run_cli("--report-csv-pretty")
+        self.assertEqual(proc.returncode, 1)  # duplicates found
+        lines = proc.stdout.splitlines()
+        self.assertTrue(lines[0].startswith("group_id | path"))
+        self.assertIn("-+-", lines[1])
+        self.assertIn("a1.txt", proc.stdout)
+        self.assertIn("| kept", proc.stdout)
+        self.assertIn("| duplicate", proc.stdout)
+        self.assertNotIn("Scanned", proc.stdout)  # table, not text
+        # Same rows as --csv (group order, statuses, hashes).
+        csv_path = self.out_root / "r.csv"
+        proc2 = self.run_cli("--csv", str(csv_path))
+        self.assertEqual(proc2.returncode, 1)
+        with open(csv_path, newline="", encoding="utf-8") as f:
+            csv_rows = list(csv.DictReader(f))
+        self.assertEqual(len(csv_rows), 7)  # 3 + 2 + 2 fixture files
+        for row in csv_rows:
+            self.assertIn(row["hash"], proc.stdout)
+            self.assertIn(Path(row["path"]).name, proc.stdout)
+
+    def test_stdout_form_conflicts_with_json(self):
+        for args in (("--report-csv-pretty", "--json"),
+                     ("--report-csv-pretty", "--report-json-pretty"),
+                     ("--delete", "--keep", "first",
+                      "--report-csv-pretty", "--json")):
+            with self.subTest(args=args):
+                proc = self.run_cli(*args)
+                self.assertEqual(proc.returncode, 2)
+                self.assertIn("cannot be combined with --json",
+                              proc.stderr)
+        self.assertTrue((self.root / "a2.txt").exists())
+
+    def test_file_form_composes_with_json_and_csv(self):
+        pretty = self.out_root / "pretty.txt"
+        csv_path = self.out_root / "r.csv"
+        proc = self.run_cli("--report-csv-pretty", str(pretty),
+                            "--csv", str(csv_path), "--json")
+        self.assertEqual(proc.returncode, 1, proc.stderr)
+        json.loads(proc.stdout)  # stdout is still the JSON report
+        text = pretty.read_text(encoding="utf-8")
+        self.assertTrue(text.startswith("group_id | path"))
+        self.assertIn("| kept", text)
+        self.assertTrue(csv_path.exists())
+
+    def test_file_form_guards(self):
+        # Same file as --csv / --report-html: refused, exit 2.
+        target = self.out_root / "same.txt"
+        for args in (("--csv", str(target),
+                      "--report-csv-pretty", str(target)),
+                     ("--report-html", str(target),
+                      "--report-csv-pretty", str(target))):
+            with self.subTest(args=args):
+                proc = self.run_cli(*args)
+                self.assertEqual(proc.returncode, 2)
+                self.assertIn("must be different files", proc.stderr)
+        # Missing parent: refused before any --delete.
+        proc = self.run_cli(
+            "--delete", "--keep", "first", "--report-csv-pretty",
+            str(self.out_root / "nope" / "pretty.txt"))
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("cannot be written", proc.stderr)
+        self.assertTrue((self.root / "a2.txt").exists())
+        # Pointing at a duplicate (the keeper): refused, intact.
+        keeper = self.root / "a1.txt"
+        proc = self.run_cli("--delete", "--keep", "first",
+                            "--report-csv-pretty", str(keeper))
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("would overwrite it", proc.stderr)
+        self.assertEqual(keeper.read_bytes(), b"A" * 100)
+        self.assertTrue((self.root / "a2.txt").exists())
+
+    def test_delete_and_dry_run_statuses(self):
+        proc = self.run_cli("--delete", "--keep", "first",
+                            "--dry-run", "--report-csv-pretty")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("DRY RUN", proc.stdout)
+        self.assertIn("| would_delete", proc.stdout)
+        self.assertTrue((self.root / "a2.txt").exists())
+        pretty = self.out_root / "pretty.txt"
+        proc = self.run_cli("--delete", "--keep", "first",
+                            "--report-csv-pretty", str(pretty))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("Deleted 4 duplicate file(s)", proc.stdout)
+        text = pretty.read_text(encoding="utf-8")
+        self.assertIn("| deleted", text)
+        self.assertIn("| kept", text)
+        self.assertTrue((self.root / "a1.txt").exists())
+        self.assertFalse((self.root / "a2.txt").exists())
+
+    def test_no_duplicates_stdout_and_file(self):
+        for name in ("a2.txt", "a3.txt", "b2.bin", "e2.txt"):
+            (self.root / name).unlink()
+        proc = self.run_cli("--report-csv-pretty")
+        self.assertEqual(proc.returncode, 0)
+        self.assertEqual(len(proc.stdout.splitlines()), 2)
+        pretty = self.out_root / "pretty.txt"
+        proc = self.run_cli("--report-csv-pretty", str(pretty))
+        self.assertEqual(proc.returncode, 0)
+        self.assertIn("No duplicate files found.", proc.stdout)
+        self.assertEqual(
+            len(pretty.read_text(encoding="utf-8").splitlines()), 2)
+
+    def test_similar_name_section_not_lost_on_stdout(self):
+        (self.root / "photo.jpg").write_bytes(b"P" * 60)
+        (self.root / "photo (1).jpg").write_bytes(b"Q" * 60)
+        proc = self.run_cli("--similar-name", "--report-csv-pretty")
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("group_id | path", proc.stdout)
+        self.assertIn("Similar-name groups (report only",
+                      proc.stdout)
+        self.assertIn("photo (1).jpg", proc.stdout)
+
+
+class ReportTargetNonRegularTests(unittest.TestCase):
+    """Regression (v1.16.0 fix): an existing --csv/--report-html
+    target that is not a regular file (FIFO, device, socket)
+    passed report_path_problem (exists + W_OK), so --delete
+    removed the duplicates first and only then did opening the
+    report block forever on a FIFO, discard into /dev/null, or
+    fail on /dev/full. Refused up front now, like other
+    unwritable targets."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        (self.root / "a.txt").write_bytes(b"D" * 100)
+        (self.root / "b.txt").write_bytes(b"D" * 100)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def run_cli(self, *args):
+        return subprocess.run(
+            [sys.executable, str(SCRIPT), str(self.root), *args],
+            capture_output=True, text=True, timeout=30)
+
+    def test_fifo_target_refused_before_delete(self):
+        if not hasattr(os, "mkfifo"):
+            self.skipTest("os.mkfifo not available")
+        fifo = self.root / "report.csv"
+        os.mkfifo(fifo)
+        self.assertIn("not a regular file",
+                      fd.csv_path_problem(fifo))
+        for flag in ("--csv", "--report-html",
+                     "--report-csv-pretty"):
+            with self.subTest(flag=flag):
+                proc = self.run_cli("--delete", "--keep", "first",
+                                    flag, str(fifo))
+                self.assertEqual(proc.returncode, 2)
+                self.assertIn("not a regular file", proc.stderr)
+                # Nothing deleted, no hang (timeout would fail).
+                self.assertTrue((self.root / "b.txt").exists())
+
+    def test_device_target_refused(self):
+        for device in ("/dev/null", "/dev/full"):
+            if not Path(device).exists():
+                continue
+            with self.subTest(device=device):
+                self.assertIn("not a regular file",
+                              fd.report_path_problem(device, "--csv"))
+                proc = self.run_cli("--delete", "--keep", "first",
+                                    "--csv", device)
+                self.assertEqual(proc.returncode, 2)
+                self.assertTrue((self.root / "b.txt").exists())
+
+    def test_symlink_to_fifo_refused_regular_still_ok(self):
+        if not hasattr(os, "mkfifo"):
+            self.skipTest("os.mkfifo not available")
+        fifo = self.root / "fifo"
+        os.mkfifo(fifo)
+        link = self.root / "link.csv"
+        link.symlink_to(fifo)
+        self.assertIn("not a regular file",
+                      fd.csv_path_problem(link))
+        # A regular file target (and symlink to one) still passes.
+        regular = self.root / "ok.csv"
+        regular.write_text("old", encoding="utf-8")
+        self.assertIsNone(fd.csv_path_problem(regular))
+        ok_link = self.root / "ok-link.csv"
+        ok_link.symlink_to(regular)
+        self.assertIsNone(fd.csv_path_problem(ok_link))
+        proc = self.run_cli("--csv", str(ok_link))
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("group_id", regular.read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":
