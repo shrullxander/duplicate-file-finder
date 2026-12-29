@@ -212,6 +212,47 @@ group_id | path                            | size_bytes | hash     | status
   Exit codes are unchanged. This is a display format — paths are
   escaped, not CSV-quoted — so use `--csv` for spreadsheets/scripts.
 
+### TSV report with `--report-tsv`
+
+The `--csv` rows (`group_id`, `path`, `size_bytes`, `hash`, `status`)
+as tab-separated values, for tools that prefer TSV over CSV:
+
+```bash
+# TSV to stdout instead of the text report (redirect to save it)
+python find_duplicates.py ~/Downloads --report-tsv
+python find_duplicates.py ~/Downloads --report-tsv > report.tsv
+
+# TSV to a file; the text/JSON report still goes to stdout
+python find_duplicates.py ~/Downloads --report-tsv report.tsv
+python find_duplicates.py ~/Downloads --report-tsv report.tsv --json
+```
+
+- **No `FILE` = stdout.** The TSV replaces the text report (a
+  `--similar-name` section still follows it), so it cannot be combined
+  with `--json` / `--report-json-pretty` or a stdout
+  `--report-csv-pretty` — all own stdout; that is a usage error
+  (exit 2). Put the flag after `PATH`. In `--delete`/`--dry-run` text
+  mode the usual summary prints first, then the TSV with the final
+  statuses.
+- **`FILE` = file report**, like `--csv`/`--report-html`: same
+  preflight (unwritable, directory, FIFO/device, broken-symlink and
+  symlink-loop targets refused with exit 2 before scanning or
+  deleting), same refusal when the path *is* a duplicate,
+  similar-name or `--keep-exact-path` file (also via symlink/hard
+  link), and it must differ from the `--csv`, `--report-html` and
+  `--report-csv-pretty` files. It composes with `--json`, `--csv`,
+  `--report-html`, `--similar-name` and `--delete`/`--dry-run`;
+  statuses match `--csv` (`kept`/`duplicate`,
+  `would_delete`/`would_trash`, `deleted`/`trashed`/`failed`/`gone`,
+  plus `skipped` for a `--keep-exact-path` group with no protected
+  copy).
+- Backslashes, tabs, carriage returns and newlines inside a path are
+  escaped visibly (`\\`, `\t`, `\r`, `\n`), so one file always
+  stays one row with exactly five tab-separated fields even when a
+  filename contains a literal tab or newline; unescape those
+  sequences to recover the real path. With no duplicates the TSV is
+  just the header row. Exit codes are unchanged.
+
 ### Only same-name duplicates (`--same-name`)
 
 By default any two files with identical content are duplicates, whatever
@@ -336,7 +377,9 @@ group_id,path,size_bytes,hash,status
   `would_delete` (`would_trash` with `--trash`); after a real
   `--delete` run it is `kept`, `deleted` / `trashed`, `failed` (the
   file could not be removed and is still there) or `gone` (it had
-  already vanished before the run).
+  already vanished before the run). Under `--keep-exact-path`, every
+  copy in a group with no protected copy is `skipped` (nothing in
+  that group is deleted).
 - With no duplicates the CSV still written, with just the header row.
   An unwritable `--csv` path (missing parent directory, a directory
   as the target, a read-only location, or an existing target that is
@@ -405,7 +448,8 @@ excluded by --exclude.`), and the JSON report carries the same count as
 ### Deleting duplicates
 
 **Report-only by default.** Deletion happens only when you pass `--delete`
-explicitly, and you must also choose which copy survives with `--keep`:
+explicitly, and you must also choose which copy survives with `--keep`
+(or name it exactly with `--keep-exact-path`, below):
 
 ```bash
 # Keep the alphabetically-first path in each group, delete the rest
@@ -459,13 +503,59 @@ that vanished or was replaced by a directory/symlink since the scan
 can never be the keeper, so a group never loses its last real copy.
 
 - The four flags cannot be used together, and none can be combined
-  with `--keep` — both are usage errors (exit 2).
+  with `--keep` or `--keep-exact-path` — usage errors (exit 2).
 - All four flags require `--delete` (like `--trash` and
   `--dry-run`); without it they are a usage error (exit 2).
 - They compose with `--exclude`, `--min-size`, `--max-size`,
   `--min-count`, `--hash-algo`, `--dry-run`, `--trash`,
-  `--report-json-pretty`, `--report-csv-pretty`, and
+  `--report-json-pretty`, `--report-csv-pretty`, `--report-tsv`, and
   `--delete-empty-dirs`.
+
+#### Keep an exact path (`--keep-exact-path PATH`)
+
+When you already know which copy is the real one, name it:
+
+```bash
+# Keep exactly this copy; delete the other copies of its group
+python find_duplicates.py ~/Downloads --delete --keep-exact-path ~/Downloads/photo.jpg
+
+# Repeatable: protect several paths (even in the same group)
+python find_duplicates.py ~/Downloads --delete \
+    --keep-exact-path ~/Downloads/photo.jpg \
+    --keep-exact-path ~/Backup/photo.jpg
+
+# Preview first
+python find_duplicates.py ~/Downloads --delete --dry-run \
+    --keep-exact-path ~/Downloads/photo.jpg
+```
+
+- In each duplicate group containing a protected path, that copy is
+  the keeper and the unprotected copies are deleted/trashed. If a
+  group contains several protected paths, **all of them are kept**.
+  Paths are compared after resolving relative/`./`/`..` components
+  and symlinked directories, so a different spelling of the same file
+  still matches; the final component is literal, and a symlinked
+  `--keep-exact-path` is refused — name the real copy, not an alias.
+- **A group containing none of the protected paths is skipped
+  entirely** — nothing in it is deleted — rather than guessing a
+  different keeper that might be the copy you meant to protect
+  elsewhere. Its rows are `skipped` in `--csv`/`--report-tsv`/
+  `--report-csv-pretty`/`--report-html`, the summary prints
+  `kept: none (... group skipped ...)`, and the JSON summary counts
+  `skipped_groups`. A protected path is never deleted, and a
+  protected copy that vanished or was replaced by a
+  directory/symlink since the scan cannot be the keeper (its group
+  is skipped unless another protected copy survives).
+- `--keep-exact-path` requires `--delete` (use `--delete --dry-run`
+  to preview) and cannot be combined with `--keep` or the other keep
+  flags. Each protected path must exist and be a regular file when
+  the run starts — a typo, directory, FIFO/device or symlink is a
+  usage error (exit 2) before anything is scanned or deleted. A
+  protected path that ends up in no duplicate group (not a
+  duplicate, excluded, or outside the filters) protects nothing and
+  is warned about. Report files (`--csv`, `--report-tsv`,
+  `--report-html`, `--report-csv-pretty`) may not point at a
+  protected file either.
 
 Before anything is deleted, the report already says which copy would
 survive and why: the text report adds a `kept:` line to every group,
@@ -563,7 +653,7 @@ Deleted 2 duplicate file(s), freed 200 byte(s) (kept: first). Removed 2 empty di
 | ---- | ------- |
 | 0 | No duplicates found (or a `--delete` run completed) |
 | 1 | Duplicates found, or `--similar-name` groups found (report mode only) |
-| 2 | Usage / input error (missing path, not a directory, bad `--min-size` / `--max-size` / `--min-count`, `--csv` / `--report-html` / `--report-csv-pretty` path overwriting a scanned file or not a regular file, `--report-csv-pretty` to stdout with `--json`, `--similar-name` with `--same-name`, conflicting `--keep` / `--keep-oldest` / `--keep-newest` / `--keep-shortest-path` / `--keep-largest`) |
+| 2 | Usage / input error (missing path, not a directory, bad `--min-size` / `--max-size` / `--min-count`, `--csv` / `--report-html` / `--report-csv-pretty` / `--report-tsv` path overwriting a scanned or `--keep-exact-path` file or not a regular file, `--report-csv-pretty` / `--report-tsv` to stdout with `--json` (or with each other), `--similar-name` with `--same-name`, conflicting `--keep` / `--keep-oldest` / `--keep-newest` / `--keep-shortest-path` / `--keep-largest` / `--keep-exact-path`, a `--keep-exact-path` that is missing, a symlink, or not a regular file) |
 
 ## Honest limits
 
@@ -614,7 +704,9 @@ Deleted 2 duplicate file(s), freed 200 byte(s) (kept: first). Removed 2 empty di
   has become a symlink, directory, FIFO or other non-regular file by the
   time `--delete` runs, it is warned about and skipped — never unlinked,
   trashed, or counted as freed space — and it can never be chosen as the
-  keeper either.
+  keeper either. The keeper is also re-checked before every removal:
+  if it vanishes or is replaced while an earlier extra is being
+  removed, removal stops for that group so the last copies survive.
 - **Not a backup tool.** It finds duplicates; it does not verify that the
   surviving copy is the "right" one, check file integrity beyond the hash,
   or protect against deleting the only copy if the keeper is later removed.

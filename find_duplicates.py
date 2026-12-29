@@ -29,6 +29,9 @@ Usage:
     python find_duplicates.py PATH --delete --keep-largest
     python find_duplicates.py PATH --report-csv-pretty
     python find_duplicates.py PATH --report-csv-pretty report.txt
+    python find_duplicates.py PATH --delete --keep-exact-path PATH/keep.txt
+    python find_duplicates.py PATH --report-tsv
+    python find_duplicates.py PATH --report-tsv report.tsv
 
 SIZE accepts plain bytes (1024) or a suffix: B, KB, MB, GB, TB
 (e.g. 1KB = 1024 bytes, 2.5MB = 2621440 bytes).
@@ -135,6 +138,56 @@ goes to stdout. In --delete/--dry-run text mode the stdout form
 prints the usual summary first, then the table with the final
 statuses. Exit codes are unchanged.
 
+--keep-exact-path PATH is a keeper policy naming the exact copy
+to protect: in each duplicate group that contains that path
+(compared after resolving relative/./.. components and symlinked
+directories, so spelling the same file differently still matches)
+that copy is the keeper and the other copies are deleted/trashed.
+The final component is literal: a symlinked --keep-exact-path
+is refused (name the real copy, not an alias).
+The flag is repeatable to protect several paths; if a group
+contains more than one protected path, every protected copy in
+it is kept and only the unprotected copies are removed. A group
+containing NONE of the protected paths is SKIPPED entirely --
+nothing in it is deleted -- because the user named the copy
+they trust and no such copy exists in that group; guessing a
+different keeper there could delete the copy they meant to
+protect elsewhere. A protected path is never deleted, and a
+protected member that vanished or was replaced by a
+directory/symlink since the scan cannot be the keeper (so its
+group is skipped unless another protected copy survives). Like
+--keep-oldest/--keep-newest it requires --delete (use
+--delete --dry-run to preview) and cannot be combined with
+--keep or the other keep flags. Each protected path must exist
+and be a regular file when the run starts, or the run is a
+usage error (exit 2) before anything is scanned or deleted --
+a typo must not silently protect nothing. A protected path
+that ends up in no duplicate group (not a duplicate, excluded,
+or outside the filters) protects nothing and is warned about.
+In --csv/--report-tsv/--report-csv-pretty/--report-html rows,
+protected copies are "kept", unprotected copies in a group with
+a keeper are "duplicate" (then would_delete/deleted/...), and
+every copy in a skipped group is "skipped".
+
+--report-tsv prints the --csv rows (group_id, path, size_bytes,
+hash, status) as tab-separated values, for tools that prefer
+TSV over CSV. With no value it writes to stdout instead of the
+text report (redirect it to save it; it cannot be combined
+with --json/--report-json-pretty or a stdout
+--report-csv-pretty, which also own stdout -- usage error,
+exit 2). With a FILE value (--report-tsv FILE, after PATH) it
+writes there like --csv -- same preflight, duplicate-file
+collision (including a --keep-exact-path target) and
+must-differ-from-the-other-reports guards, statuses recording
+what a --delete/--dry-run did -- and the text/JSON report
+still goes to stdout. Backslashes, tabs, carriage returns and
+newlines inside a path are escaped visibly (\\\\, \\t, \\r,
+\\n), so one file always stays one row with exactly five
+fields; unescape those sequences to recover the real path.
+In --delete/--dry-run text mode the stdout form prints the
+usual summary first, then the TSV with the final statuses.
+Exit codes are unchanged.
+
 --report-json-pretty prints the JSON report pretty-printed with
 2-space indent and sorted (stable) keys, so diffs of saved
 reports are meaningful. It implies --json (the flag alone is
@@ -177,10 +230,16 @@ try:
 except ImportError:  # optional dependency; fallback below handles it
     send2trash = None
 
-__version__ = "1.16.0"
+__version__ = "1.17.0"
 
 KEEP_POLICIES = ("first", "newest", "oldest", "shortest-path",
                  "largest")
+# The --keep-exact-path policy is not a --keep choice (it needs
+# the protected paths, not just a name), so it lives outside
+# KEEP_POLICIES; choose_keeper/choose_keepers accept it when
+# keep_exact_paths are supplied.
+EXACT_PATH_POLICY = "exact-path"
+_ALL_KEEP_POLICIES = KEEP_POLICIES + (EXACT_PATH_POLICY,)
 
 CHUNK_SIZE = 1024 * 1024  # 1 MiB read chunks
 
@@ -822,7 +881,88 @@ def _surviving_copies(group: list[Path]):
     return survivors
 
 
-def choose_keeper(group: list[Path], keep: str) -> Path:
+def _resolved(path) -> Path:
+    """*path* resolved for exact-path comparison: relative, ./..
+    components and symlinked directories normalized away, so
+    different spellings of the same file compare equal. A
+    symlink loop / unresolvable path falls back to the absolute
+    spelling instead of raising."""
+    try:
+        return Path(path).resolve()
+    except (OSError, RuntimeError):
+        return Path(path).absolute()
+
+
+def _normalized_exact_paths(keep_exact_paths) -> list[Path]:
+    """--keep-exact-path values normalized for comparison,
+    de-duplicated, order preserved. Accepts None, one path, or
+    an iterable of paths.
+
+    The parent directory is resolved (relative, ./.. spellings
+    and symlinked directories all normalize to the same path),
+    but the final component is kept literal and a final symlink
+    is NOT followed: the policy protects exactly the named
+    path, so a symlink alias of a copy does not protect the
+    copy (name the real copy; the CLI refuses a symlinked
+    --keep-exact-path), and a protected path replaced by a
+    symlink to another member cannot turn that member into
+    the keeper."""
+    if keep_exact_paths is None:
+        return []
+    if isinstance(keep_exact_paths, (str, Path)):
+        keep_exact_paths = [keep_exact_paths]
+    normalized: list[Path] = []
+    seen: set[str] = set()
+    for value in keep_exact_paths:
+        absolute = Path(value).absolute()
+        candidate = _resolved(absolute.parent) / absolute.name
+        if str(candidate) not in seen:
+            seen.add(str(candidate))
+            normalized.append(candidate)
+    return normalized
+
+
+def _is_exact_path(path: Path, normalized: list[Path]) -> bool:
+    """True when *path* is one of the protected exact paths."""
+    return bool(normalized) and _resolved(path) in normalized
+
+
+def _is_surviving_copy(path: Path) -> bool:
+    """True when *path* is still a regular, non-symlink file
+    (not vanished, not replaced by a directory/symlink/FIFO)."""
+    if path.is_symlink():
+        return False
+    try:
+        return stat.S_ISREG(path.stat().st_mode)
+    except OSError:
+        return False
+
+
+EXACT_PATH_SKIP_REASON = (
+    "no --keep-exact-path copy in this group; group skipped, "
+    "nothing deleted from it")
+
+
+def choose_keepers(group: list[Path], keep: str,
+                   keep_exact_paths=None) -> list[Path]:
+    """Every copy of *group* that survives under policy *keep*.
+
+    Normally exactly one (choose_keeper's pick). Under
+    'exact-path' it is every surviving protected copy in the
+    group -- possibly several, when --keep-exact-path was
+    repeated -- and an EMPTY list when the group contains no
+    surviving protected copy, meaning the group must be
+    skipped entirely: nothing in it may be deleted.
+    """
+    if keep == EXACT_PATH_POLICY:
+        normalized = _normalized_exact_paths(keep_exact_paths)
+        return [path for path, _st in _surviving_copies(group)
+                if _is_exact_path(path, normalized)]
+    return [choose_keeper(group, keep)]
+
+
+def choose_keeper(group: list[Path], keep: str,
+                  keep_exact_paths=None) -> Path | None:
     """Pick the one file in a group that survives a --delete run.
 
     Policies: 'first' (first surviving member in group order, i.e.
@@ -846,9 +986,18 @@ def choose_keeper(group: list[Path], keep: str) -> Path:
     under every policy. Only when no member survives at all is
     group[0] returned, and then remove_extras finds no real copy
     left to delete. An unknown policy raises ValueError.
+
+    Under 'exact-path' (*keep_exact_paths* required) the keeper
+    is the first surviving protected copy in the group, or None
+    when the group contains no surviving protected copy -- the
+    group is then skipped, never deleted from (see
+    choose_keepers for every protected copy in the group).
     """
-    if keep not in KEEP_POLICIES:
+    if keep not in _ALL_KEEP_POLICIES:
         raise ValueError(f"unknown --keep policy: {keep!r}")
+    if keep == EXACT_PATH_POLICY:
+        keepers = choose_keepers(group, keep, keep_exact_paths)
+        return keepers[0] if keepers else None
     survivors = _surviving_copies(group)
     if not survivors:
         return group[0]
@@ -866,7 +1015,8 @@ def choose_keeper(group: list[Path], keep: str) -> Path:
     return min(survivors, key=lambda item: item[1].st_mtime)[0]  # oldest
 
 
-def keeper_info(group: list[Path], keep: str) -> tuple[Path, str]:
+def keeper_info(group: list[Path], keep: str,
+                keep_exact_paths=None) -> tuple[Path | None, str]:
     """Return (keeper, reason) for a group under policy *keep*.
 
     The keeper is the file choose_keeper() picks; the reason says why
@@ -880,8 +1030,16 @@ def keeper_info(group: list[Path], keep: str) -> tuple[Path, str]:
     the keeper's local mtime for the time-based policies. A keeper
     that vanished between the scan and now (choose_keeper falls
     back to group[0] when no member survives) still gets a reason,
-    without a timestamp it cannot supply.
+    without a timestamp it cannot supply. Under 'exact-path'
+    the reason is "protected by --keep-exact-path (exact
+    path)", and a group with no surviving protected copy
+    returns (None, EXACT_PATH_SKIP_REASON).
     """
+    if keep == EXACT_PATH_POLICY:
+        keeper = choose_keeper(group, keep, keep_exact_paths)
+        if keeper is None:
+            return None, EXACT_PATH_SKIP_REASON
+        return keeper, "protected by --keep-exact-path (exact path)"
     keeper = choose_keeper(group, keep)
     if keep == "first":
         return keeper, "first path alphabetically"
@@ -911,6 +1069,21 @@ def keeper_info(group: list[Path], keep: str) -> tuple[Path, str]:
         return keeper, f"{keep} by modification time (file is gone)"
     when = datetime.fromtimestamp(mtime).strftime("%Y-%m-%dT%H:%M:%S")
     return keeper, f"{keep} by modification time ({when})"
+
+
+def keeper_infos(group: list[Path], keep: str,
+                 keep_exact_paths=None) -> list[tuple[Path, str]]:
+    """(keeper, reason) for EVERY surviving copy of *group*:
+    one entry under the usual policies, one per protected copy
+    under 'exact-path', and an empty list for an exact-path
+    group with no surviving protected copy (skipped group)."""
+    if keep == EXACT_PATH_POLICY:
+        return [(keeper,
+                 "protected by --keep-exact-path (exact path)")
+                for keeper in choose_keepers(group, keep,
+                                             keep_exact_paths)]
+    keeper, reason = keeper_info(group, keep)
+    return [(keeper, reason)]
 
 
 def _unique_trash_name(trash_files: Path, name: str) -> str:
@@ -1011,8 +1184,9 @@ def _extra_size(path: Path) -> int | None:
 
 
 def remove_extras(groups: list[list[Path]], keep: str,
-                  trash: bool = False) -> tuple[int, int, int]:
-    """Remove every file in each group except the keeper.
+                  trash: bool = False,
+                  keep_exact_paths=None) -> tuple[int, int, int]:
+    """Remove every file in each group except the keeper(s).
 
     With trash=False files are permanently deleted with unlink().
     With trash=True they are moved to the system trash instead; a file
@@ -1026,19 +1200,49 @@ def remove_extras(groups: list[list[Path]], keep: str,
     freed total, so a --trash run wrongly claimed to have freed space
     it had not.)
 
+    Under 'exact-path' every surviving protected copy in a group
+    is a keeper and a protected path is never removed; a group
+    with no surviving protected copy is skipped entirely.
+
+    Before EACH removal the keeper(s) are re-checked: a keeper
+    that vanished or was replaced since the group started (e.g.
+    deleted by another process while an earlier extra was being
+    trashed) used to go unnoticed, so the remaining extras were
+    still removed and the group was left with no copy at all.
+    Now removal stops for that group as soon as no keeper
+    survives as a regular, non-symlink file.
+
     A file that cannot be removed is reported and skipped, never fatal.
     """
     removed = 0
     freed = 0
     trashed = 0
+    normalized = _normalized_exact_paths(keep_exact_paths)
     for group in groups:
-        keeper = choose_keeper(group, keep)
+        keepers = choose_keepers(group, keep, keep_exact_paths)
+        if not keepers:
+            print(f"warning: skipping duplicate group {group}: "
+                  f"{EXACT_PATH_SKIP_REASON}", file=sys.stderr)
+            continue
         for path in group:
-            if path == keeper:
-                continue
+            if path in keepers or _is_exact_path(path, normalized):
+                continue  # a keeper / protected path: never removed
+            if not any(_is_surviving_copy(k) for k in keepers):
+                print(f"warning: keeper(s) {keepers} no longer "
+                      f"exist as regular files; keeping the "
+                      f"remaining copies in group {group}",
+                      file=sys.stderr)
+                break
             size = _extra_size(path)
             if size is None:
                 continue
+            # Re-check after _extra_size too: it is the last
+            # moment before the unlink/trash.
+            if not any(_is_surviving_copy(k) for k in keepers):
+                print(f"warning: keeper(s) {keepers} no longer "
+                      f"exist as regular files; keeping {path}",
+                      file=sys.stderr)
+                break
             if trash:
                 if not move_to_trash(path):
                     continue
@@ -1056,7 +1260,8 @@ def remove_extras(groups: list[list[Path]], keep: str,
 
 
 def plan_removal(groups: list[list[Path]], keep: str,
-                 trash: bool = False) -> tuple[list[Path], int, int]:
+                 trash: bool = False,
+                 keep_exact_paths=None) -> tuple[list[Path], int, int]:
     """What remove_extras() would do, without touching anything.
 
     Returns (extras, freed_bytes, trashed_bytes): extras is the list of
@@ -1064,15 +1269,23 @@ def plan_removal(groups: list[list[Path]], keep: str,
     instead of freed, exactly like remove_extras(). A file that
     vanished between the scan and now, or was replaced by a
     symlink / non-regular file, is warned about and left out,
-    mirroring remove_extras() skipping it. Used by --dry-run.
+    mirroring remove_extras() skipping it. Under 'exact-path' a
+    group with no surviving protected copy contributes no
+    extras (skipped group), and protected paths are never
+    extras. Used by --dry-run.
     """
     extras: list[Path] = []
     freed = 0
     trashed = 0
+    normalized = _normalized_exact_paths(keep_exact_paths)
     for group in groups:
-        keeper = choose_keeper(group, keep)
+        keepers = choose_keepers(group, keep, keep_exact_paths)
+        if not keepers:
+            print(f"warning: skipping duplicate group {group}: "
+                  f"{EXACT_PATH_SKIP_REASON}", file=sys.stderr)
+            continue
         for path in group:
-            if path == keeper:
+            if path in keepers or _is_exact_path(path, normalized):
                 continue
             size = _extra_size(path)
             if size is None:
@@ -1201,7 +1414,8 @@ def report_text(groups: list[list[Path]], scanned: int, root: Path,
                 skipped_outside_time_window: int = 0,
                 same_name: bool = False,
                 similar_groups=None,
-                similar_name: bool = False) -> str:
+                similar_name: bool = False,
+                keep_exact_paths=None) -> str:
     """Human-readable report, including a per-group size report.
 
     Each group line shows the size of one copy, the group's total size
@@ -1266,8 +1480,12 @@ def report_text(groups: list[list[Path]], scanned: int, root: Path,
                      f"({fmt(wasted_bytes(group))} wasted)")
         for path in group:
             lines.append(f"  {path}")
-        keeper, reason = keeper_info(group, keep)
-        lines.append(f"  kept: {keeper} ({reason})")
+        infos = keeper_infos(group, keep, keep_exact_paths)
+        if infos:
+            for keeper, reason in infos:
+                lines.append(f"  kept: {keeper} ({reason})")
+        else:
+            lines.append(f"  kept: none ({EXACT_PATH_SKIP_REASON})")
     lines.append("\nSize report")
     for i, group in enumerate(groups, 1):
         size = _group_size(group)
@@ -1299,7 +1517,8 @@ def report_json(groups: list[list[Path]], scanned: int, root: Path,
                 same_name: bool = False,
                 similar_groups=None,
                 similar_name: bool = False,
-                pretty: bool = False) -> str:
+                pretty: bool = False,
+                keep_exact_paths=None) -> str:
     """JSON report. With pretty=True (--report-json-pretty) the
     output is pretty-printed with 2-space indent and sorted keys,
     so saved reports diff cleanly; the default keeps the existing
@@ -1307,7 +1526,10 @@ def report_json(groups: list[list[Path]], scanned: int, root: Path,
     same either way."""
     json_groups = []
     for group in groups:
-        keeper, reason = keeper_info(group, keep)
+        infos = keeper_infos(group, keep, keep_exact_paths)
+        keeper = infos[0][0] if infos else None
+        reason = (infos[0][1] if infos
+                  else EXACT_PATH_SKIP_REASON)
         json_groups.append({
             "size_bytes": _group_size(group),
             "size_human": format_bytes(_group_size(group)),
@@ -1318,10 +1540,13 @@ def report_json(groups: list[list[Path]], scanned: int, root: Path,
             "wasted_bytes_human": format_bytes(wasted_bytes(group)),
             "files": [str(p) for p in group],
             # Which copy a --delete run would keep under the keep
-            # policy, and why: "kept" is the surviving path,
-            # "kept_policy" the policy name, "kept_reason" the
-            # human-readable justification.
-            "kept": str(keeper),
+            # policy, and why: "kept" is the first surviving path
+            # (null for an exact-path group with no protected
+            # copy, which is skipped), "kept_files" every
+            # surviving path, "kept_policy" the policy name,
+            # "kept_reason" the human-readable justification.
+            "kept": str(keeper) if keeper is not None else None,
+            "kept_files": [str(k) for k, _r in infos],
             "kept_policy": keep,
             "kept_reason": reason,
         })
@@ -1342,6 +1567,9 @@ def report_json(groups: list[list[Path]], scanned: int, root: Path,
         "skipped_outside_time_window": skipped_outside_time_window,
         "newer_than": format_time_filter(newer_than),
         "older_than": format_time_filter(older_than),
+        "keep_exact_paths": [str(x) for x in
+                             _normalized_exact_paths(
+                                 keep_exact_paths)],
         "groups": json_groups,
         "total_wasted_bytes": sum(wasted_bytes(g) for g in groups),
         "total_wasted_bytes_human": format_bytes(
@@ -1364,10 +1592,13 @@ CSV_COLUMNS = ["group_id", "path", "size_bytes", "hash", "status"]
 
 
 def build_csv_rows(groups: list[list[Path]], keep: str,
-                   hash_algo: str = "sha256") -> list[dict]:
+                   hash_algo: str = "sha256",
+                   keep_exact_paths=None) -> list[dict]:
     """One row per duplicate file for --csv: group id, path, size, the
     content hash, and the file's status under the *keep* policy
-    ("kept" for the surviving copy, "duplicate" for the rest).
+    ("kept" for every surviving copy, "duplicate" for the rest,
+    or "skipped" for every copy of an exact-path group with no
+    surviving protected copy -- nothing in it is deleted).
 
     Files are hashed here, before any --delete run removes them, so
     the hash column survives deletion; that means a --csv run hashes
@@ -1378,16 +1609,22 @@ def build_csv_rows(groups: list[list[Path]], keep: str,
     """
     rows: list[dict] = []
     for group_id, group in enumerate(groups, 1):
-        keeper = choose_keeper(group, keep)
+        keepers = choose_keepers(group, keep, keep_exact_paths)
         size = _group_size(group)
         for path in group:
             digest = hash_of(path, hash_algo) or ""
+            if path in keepers:
+                status = "kept"
+            elif not keepers:
+                status = "skipped"
+            else:
+                status = "duplicate"
             rows.append({
                 "group_id": group_id,
                 "path": path,
                 "size_bytes": size,
                 "hash": digest,
-                "status": "kept" if path == keeper else "duplicate",
+                "status": status,
             })
     return rows
 
@@ -1461,6 +1698,50 @@ def write_csv_pretty_report(report_path, rows: list[dict]) -> bool:
             f.write(render_csv_pretty(rows))
     except OSError as exc:
         print(f"error: cannot write pretty CSV report to "
+              f"{report_path}: {exc}", file=sys.stderr)
+        return False
+    return True
+
+
+def _tsv_cell(value) -> str:
+    """One cell of the --report-tsv output: backslashes, tabs,
+    carriage returns and newlines are escaped visibly (\\\\,
+    \\t, \\r, \\n -- backslash first, so the escapes
+    themselves are unambiguous), keeping one file on one row
+    with exactly five tab-separated fields even when a filename
+    contains a literal tab or newline."""
+    return (str(value).replace("\\", "\\\\")
+            .replace("\r", "\\r").replace("\n", "\\n")
+            .replace("\t", "\\t"))
+
+
+def render_tsv(rows: list[dict]) -> str:
+    """The --csv rows as tab-separated values (--report-tsv):
+    same columns (group_id, path, size_bytes, hash, status)
+    and same statuses as --csv, one row per file, header first.
+    Cells are escaped with _tsv_cell, never quoted, so splitting
+    a line on tabs always yields exactly five fields; unescape
+    \\\\, \\t, \\r, \\n to recover a path verbatim. An empty
+    report is just the header line."""
+    lines = ["\t".join(CSV_COLUMNS)]
+    for row in rows:
+        lines.append("\t".join([
+            str(row["group_id"]), _tsv_cell(row["path"]),
+            str(row["size_bytes"]), _tsv_cell(row["hash"]),
+            _tsv_cell(row["status"])]))
+    return "\n".join(lines) + "\n"
+
+
+def write_tsv_report(report_path, rows: list[dict]) -> bool:
+    """Write render_tsv(rows) to *report_path*; True on
+    success, else warn + False (same contract as
+    write_csv_report)."""
+    try:
+        with open(report_path, "w", encoding="utf-8",
+                  newline="") as f:
+            f.write(render_tsv(rows))
+    except OSError as exc:
+        print(f"error: cannot write TSV report to "
               f"{report_path}: {exc}", file=sys.stderr)
         return False
     return True
@@ -1607,6 +1888,7 @@ _HTML_STATUS_LABELS = {
     "trashed": "trashed",
     "failed": "failed (still present)",
     "gone": "gone before the run",
+    "skipped": "skipped (no --keep-exact-path copy in group)",
 }
 
 
@@ -1617,7 +1899,8 @@ def render_html_report(groups, scanned: int, root: Path,
                        similar_name: bool = False,
                        exact_rows=None,
                        min_count: int = 2,
-                       same_name: bool = False) -> str:
+                       same_name: bool = False,
+                       keep_exact_paths=None) -> str:
     """Standalone HTML report: inline CSS only, no external
     assets, no JavaScript, and every dynamic value (paths above
     all — a file may literally be named '<script>.txt') passed
@@ -1633,7 +1916,8 @@ def render_html_report(groups, scanned: int, root: Path,
     """
     esc = html_lib.escape
     if exact_rows is None:
-        exact_rows = build_csv_rows(groups, keep, hash_algo)
+        exact_rows = build_csv_rows(groups, keep, hash_algo,
+                                    keep_exact_paths)
     status_by_path = {str(r["path"]): r["status"] for r in exact_rows}
     rows_by_group: dict[int, list[dict]] = defaultdict(list)
     for row in exact_rows:
@@ -1676,7 +1960,7 @@ def render_html_report(groups, scanned: int, root: Path,
             f"{esc(format_bytes(total_wasted))} wasted of "
             f"{esc(format_bytes(total_dup))} in duplicate files.</p>")
         for group_id, group in enumerate(groups, 1):
-            keeper, reason = keeper_info(group, keep)
+            infos = keeper_infos(group, keep, keep_exact_paths)
             size = _group_size(group)
             out.append(
                 f"<h2>Group {group_id}: {len(group)} files, "
@@ -1684,9 +1968,15 @@ def render_html_report(groups, scanned: int, root: Path,
                 f"{esc(format_bytes(total_bytes(group)))} total "
                 f"({esc(format_bytes(wasted_bytes(group)))} "
                 f"wasted)</h2>")
-            out.append(
-                f"<p>Kept: <code>{esc(str(keeper))}</code> "
-                f"({esc(reason)})</p>")
+            if infos:
+                for keeper, reason in infos:
+                    out.append(
+                        f"<p>Kept: <code>{esc(str(keeper))}</code> "
+                        f"({esc(reason)})</p>")
+            else:
+                out.append(
+                    f"<p>Kept: none "
+                    f"({esc(EXACT_PATH_SKIP_REASON)})</p>")
             out.append("<table><tr><th>Path</th><th>Size</th>"
                        "<th>Hash</th><th>Status</th></tr>")
             for row in rows_by_group.get(group_id, []):
@@ -1749,6 +2039,8 @@ def write_html_report(html_path, text: str) -> bool:
 # to stdout. A distinct sentinel (not None / "") so "flag absent",
 # "flag alone" and "flag with a file" stay three different states.
 _CSV_PRETTY_STDOUT = object()
+# Same three-state sentinel for --report-tsv.
+_TSV_STDOUT = object()
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -1915,6 +2207,27 @@ def build_parser() -> argparse.ArgumentParser:
              "for machine consumption.",
     )
     parser.add_argument(
+        "--report-tsv", nargs="?", const=_TSV_STDOUT,
+        default=None, metavar="FILE",
+        help="the --csv rows (group_id, path, size_bytes, hash, "
+             "status) as tab-separated values. With no FILE (put "
+             "the flag after PATH) the TSV goes to stdout "
+             "instead of the text report -- redirect it to save "
+             "it; it cannot be combined with "
+             "--json/--report-json-pretty or a stdout "
+             "--report-csv-pretty (all own stdout). With a FILE "
+             "it writes there like --csv/--report-html (same "
+             "preflight and collision guards, must differ from "
+             "the --csv/--report-html/--report-csv-pretty "
+             "files) and the text/JSON report still goes to "
+             "stdout. Backslashes, tabs, carriage returns and "
+             "newlines in paths are escaped (\\\\, \\t, "
+             "\\r, \\n) so one file stays one row with five "
+             "fields. Statuses match --csv, including after "
+             "--delete/--dry-run (skipped for an exact-path "
+             "group with no protected copy).",
+    )
+    parser.add_argument(
         "--report-html", default=None, metavar="FILE",
         help="also write a standalone HTML report to FILE (inline "
              "CSS, no external assets or JavaScript, paths "
@@ -1934,7 +2247,8 @@ def build_parser() -> argparse.ArgumentParser:
         "--delete", action="store_true",
         help="DANGER: delete all but one file per duplicate group. "
              "Requires --keep (or --keep-oldest / --keep-newest / "
-             "--keep-shortest-path / --keep-largest). Without this "
+             "--keep-shortest-path / --keep-largest / "
+             "--keep-exact-path). Without this "
              "flag nothing is "
              "deleted.",
     )
@@ -1976,21 +2290,22 @@ def build_parser() -> argparse.ArgumentParser:
              "--keep-oldest / --keep-newest / "
              "--keep-shortest-path / --keep-largest flags are "
              "shorthands for the matching --keep policy and cannot "
-             "be combined with --keep or with each other.",
+             "be combined with --keep, with each other, or with "
+             "--keep-exact-path.",
     )
     parser.add_argument(
         "--keep-oldest", action="store_true",
         help="shorthand for --keep oldest: keep the oldest copy (by "
              "modification time) in each group and delete the rest. "
              "Requires --delete; cannot be combined with --keep-newest, "
-             "--keep-shortest-path, --keep-largest or --keep.",
+             "--keep-shortest-path, --keep-largest or --keep/--keep-exact-path.",
     )
     parser.add_argument(
         "--keep-newest", action="store_true",
         help="shorthand for --keep newest: keep the newest copy (by "
              "modification time) in each group and delete the rest. "
              "Requires --delete; cannot be combined with --keep-oldest, "
-             "--keep-shortest-path, --keep-largest or --keep.",
+             "--keep-shortest-path, --keep-largest or --keep/--keep-exact-path.",
     )
     parser.add_argument(
         "--keep-shortest-path", action="store_true",
@@ -1998,7 +2313,7 @@ def build_parser() -> argparse.ArgumentParser:
              "the shortest path (character count; ties broken "
              "lexicographically) in each group and delete the rest. "
              "Requires --delete; cannot be combined with --keep-oldest, "
-             "--keep-newest, --keep-largest or --keep.",
+             "--keep-newest, --keep-largest or --keep/--keep-exact-path.",
     )
     parser.add_argument(
         "--keep-largest", action="store_true",
@@ -2010,7 +2325,29 @@ def build_parser() -> argparse.ArgumentParser:
              "written); ties are broken lexicographically by "
              "path. Requires --delete; cannot be combined with "
              "--keep-oldest, --keep-newest, --keep-shortest-path "
-             "or --keep.",
+             "or --keep/--keep-exact-path.",
+    )
+    parser.add_argument(
+        "--keep-exact-path", action="append", default=None,
+        metavar="PATH",
+        help="keeper policy naming the exact copy to protect: "
+             "in each duplicate group containing PATH (compared "
+             "after resolving relative/./.. components and "
+             "symlinked directories) that copy is kept and the "
+             "other copies are deleted/trashed. Repeatable to "
+             "protect several paths; a group containing several "
+             "protected copies keeps them all. A group "
+             "containing NONE of the protected paths is skipped "
+             "entirely -- nothing in it is deleted -- rather "
+             "than guessing a different keeper. A protected "
+             "path is never deleted. Requires --delete (use "
+             "--delete --dry-run to preview); cannot be "
+             "combined with --keep, --keep-oldest, "
+             "--keep-newest, --keep-shortest-path or "
+             "--keep-largest. PATH must exist and be a regular "
+             "file when the run starts (usage error otherwise); "
+             "a protected path in no duplicate group protects "
+             "nothing and is warned about.",
     )
     parser.add_argument(
         "--version", action="version",
@@ -2033,6 +2370,37 @@ def _same_report_target(a, b) -> bool:
     except OSError:
         return False
     return (st_a.st_dev, st_a.st_ino) == (st_b.st_dev, st_b.st_ino)
+
+
+def keep_exact_path_problem(value) -> str | None:
+    """Why --keep-exact-path *value* cannot protect anything, or
+    None if it can. Checked before scanning/deleting: the path
+    must exist and be a regular file, and must not itself be
+    a symlink (the policy protects exactly the named path;
+    name the real copy, not an alias), so a typo, a directory,
+    a FIFO/device or a symlink is a usage error instead of
+    silently protecting nothing while other copies are
+    deleted."""
+    if not str(value).strip():
+        return "--keep-exact-path path must not be empty"
+    if Path(value).is_symlink():
+        return (f"--keep-exact-path {value} is a symlink; "
+                f"name the real copy to protect")
+    try:
+        resolved = Path(value).resolve()
+    except (OSError, RuntimeError):
+        return (f"--keep-exact-path {value} cannot be resolved "
+                f"(symlink loop or unresolvable symlink)")
+    if not resolved.exists():
+        return f"--keep-exact-path {value} does not exist"
+    try:
+        st = resolved.stat()
+    except OSError as exc:
+        return f"--keep-exact-path {value} cannot be checked: {exc}"
+    if not stat.S_ISREG(st.st_mode):
+        return (f"--keep-exact-path {value} is not a regular "
+                f"file")
+    return None
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -2097,9 +2465,31 @@ def main(argv: list[str] | None = None) -> int:
         if problem is not None:
             print(f"error: {problem}", file=sys.stderr)
             return 2
+    # --report-tsv: same three states as --report-csv-pretty.
+    tsv_stdout = args.report_tsv is _TSV_STDOUT
+    tsv_file = None if tsv_stdout else args.report_tsv
+    if tsv_stdout and (args.json or args.report_json_pretty):
+        print("error: --report-tsv without a FILE writes "
+              "the TSV to stdout and cannot be combined with "
+              "--json/--report-json-pretty (both own stdout); "
+              "give --report-tsv a FILE or drop the JSON "
+              "flag", file=sys.stderr)
+        return 2
+    if tsv_stdout and csv_pretty_stdout:
+        print("error: --report-tsv and --report-csv-pretty "
+              "without a FILE both write to stdout and cannot "
+              "be combined; give one of them a FILE",
+              file=sys.stderr)
+        return 2
+    if tsv_file is not None:
+        problem = report_path_problem(tsv_file, "--report-tsv")
+        if problem is not None:
+            print(f"error: {problem}", file=sys.stderr)
+            return 2
     report_files = [(flag, path) for flag, path in (
         ("--csv", args.csv), ("--report-html", args.report_html),
-        ("--report-csv-pretty", csv_pretty_file)) if path]
+        ("--report-csv-pretty", csv_pretty_file),
+        ("--report-tsv", tsv_file)) if path]
     for i, (flag_a, path_a) in enumerate(report_files):
         for flag_b, path_b in report_files[i + 1:]:
             if _same_report_target(path_a, path_b):
@@ -2137,7 +2527,36 @@ def main(argv: list[str] | None = None) -> int:
         print(f"error: {keep_flags[0]} requires --delete",
               file=sys.stderr)
         return 2
-    if args.delete and args.keep is None and not keep_flags:
+    keep_exact_paths = args.keep_exact_path or []
+    if keep_exact_paths and (keep_flags or args.keep is not None):
+        print("error: --keep-exact-path cannot be combined with "
+              "--keep, --keep-oldest, --keep-newest, "
+              "--keep-shortest-path or --keep-largest",
+              file=sys.stderr)
+        return 2
+    if keep_exact_paths and not args.delete:
+        print("error: --keep-exact-path requires --delete "
+              "(use --delete --dry-run to preview)",
+              file=sys.stderr)
+        return 2
+    for value in keep_exact_paths:
+        problem = keep_exact_path_problem(value)
+        if problem is not None:
+            print(f"error: {problem}", file=sys.stderr)
+            return 2
+    for flag, report_path in report_files:
+        for value in keep_exact_paths:
+            if _same_report_target(report_path, value):
+                # Even when the protected file is in no group,
+                # a report must never truncate it.
+                print(f"error: {flag} path {report_path} is the "
+                      f"--keep-exact-path file {value}; writing "
+                      f"the report there would overwrite the "
+                      f"protected copy. Choose a different "
+                      f"{flag} path.", file=sys.stderr)
+                return 2
+    if (args.delete and args.keep is None and not keep_flags
+            and not keep_exact_paths):
         # The --delete help and the README both say --delete requires
         # --keep, but the old code silently defaulted to 'first' here,
         # so `--delete` with no keep policy at all permanently deleted
@@ -2145,15 +2564,17 @@ def main(argv: list[str] | None = None) -> int:
         # one irreversible action this tool does, so it now refuses
         # instead of guessing which copy survives.
         print("error: --delete requires --keep, --keep-oldest, "
-              "--keep-newest, --keep-shortest-path or "
-              "--keep-largest "
+              "--keep-newest, --keep-shortest-path, "
+              "--keep-largest or --keep-exact-path "
               "(choose which copy survives)", file=sys.stderr)
         return 2
 
     # Effective keeper policy: the flags are shorthands for the
     # matching --keep policy; --keep on its own wins when no flag
     # is given; otherwise the default is 'first'.
-    if args.keep_oldest:
+    if keep_exact_paths:
+        keep = EXACT_PATH_POLICY
+    elif args.keep_oldest:
         keep = "oldest"
     elif args.keep_newest:
         keep = "newest"
@@ -2191,10 +2612,19 @@ def main(argv: list[str] | None = None) -> int:
         print(f"error: {exc}", file=sys.stderr)
         return 2
 
+    if keep_exact_paths:
+        grouped = {_resolved(path) for group in groups
+                   for path in group}
+        for value in _normalized_exact_paths(keep_exact_paths):
+            if value not in grouped:
+                print(f"warning: --keep-exact-path {value} is "
+                      f"not in any duplicate group; it protects "
+                      f"nothing in this run", file=sys.stderr)
     for flag, report_path in (("--csv", args.csv),
                               ("--report-html", args.report_html),
                               ("--report-csv-pretty",
-                               csv_pretty_file)):
+                               csv_pretty_file),
+                              ("--report-tsv", tsv_file)):
         if not report_path:
             continue
         collision = report_path_collision(report_path, groups,
@@ -2213,14 +2643,17 @@ def main(argv: list[str] | None = None) -> int:
     # Build the --csv rows now, before any --delete run removes files:
     # the hashes are taken while the files still exist, and the
     # delete/dry-run branches below only update the status column.
-    csv_rows = build_csv_rows(groups, keep, args.hash_algo) \
+    csv_rows = build_csv_rows(groups, keep, args.hash_algo,
+                              keep_exact_paths) \
         if args.csv else None
     # The HTML and pretty-CSV reports share the same
     # rows/statuses; build them even without --csv so hashes
     # survive a --delete run.
     exact_rows = csv_rows if csv_rows is not None else (
-        build_csv_rows(groups, keep, args.hash_algo)
-        if (args.report_html or args.report_csv_pretty is not None)
+        build_csv_rows(groups, keep, args.hash_algo,
+                       keep_exact_paths)
+        if (args.report_html or args.report_csv_pretty is not None
+                or args.report_tsv is not None)
         else None)
 
     def write_reports() -> bool:
@@ -2237,10 +2670,14 @@ def main(argv: list[str] | None = None) -> int:
                     similar_name=args.similar_name,
                     exact_rows=exact_rows,
                     min_count=args.min_count,
-                    same_name=args.same_name)):
+                    same_name=args.same_name,
+                    keep_exact_paths=keep_exact_paths)):
             ok = False
         if csv_pretty_file is not None and not \
                 write_csv_pretty_report(csv_pretty_file, exact_rows):
+            ok = False
+        if tsv_file is not None and not \
+                write_tsv_report(tsv_file, exact_rows):
             ok = False
         return ok
 
@@ -2250,6 +2687,14 @@ def main(argv: list[str] | None = None) -> int:
         # (the --delete/--dry-run summaries print that section
         # themselves, so they pass include_similar=False).
         print(render_csv_pretty(exact_rows), end="")
+        if include_similar:
+            for line in _similar_section_lines(
+                    similar_groups, lambda n: f"{n} byte(s)"):
+                print(line)
+
+    def print_tsv(include_similar: bool = True) -> None:
+        # Stdout form, mirroring print_csv_pretty.
+        print(render_tsv(exact_rows), end="")
         if include_similar:
             for line in _similar_section_lines(
                     similar_groups, lambda n: f"{n} byte(s)"):
@@ -2268,7 +2713,8 @@ def main(argv: list[str] | None = None) -> int:
                 same_name=args.same_name,
                 similar_groups=similar_groups,
                 similar_name=args.similar_name,
-                pretty=args.report_json_pretty)
+                pretty=args.report_json_pretty,
+                keep_exact_paths=keep_exact_paths)
         return report_text(
             groups, scanned, args.path, skipped,
             skipped_links, skipped_excluded,
@@ -2277,13 +2723,16 @@ def main(argv: list[str] | None = None) -> int:
             min_count=args.min_count,
             skipped_outside_time_window=skipped_outside_time_window,
             same_name=args.same_name, similar_groups=similar_groups,
-            similar_name=args.similar_name)
+            similar_name=args.similar_name,
+            keep_exact_paths=keep_exact_paths)
 
     if args.delete:
         if not groups:
             # Similar-name groups alone delete nothing, ever.
             if csv_pretty_stdout:
                 print_csv_pretty()
+            elif tsv_stdout:
+                print_tsv()
             else:
                 print(report(), end="")
             if not write_reports():
@@ -2292,13 +2741,29 @@ def main(argv: list[str] | None = None) -> int:
         # Decide the keepers once, before anything is deleted, so the
         # preview, the real run and the summaries all name the same
         # surviving copies.
-        keepers = [keeper_info(group, keep) for group in groups]
+        keeper_groups = [keeper_infos(group, keep,
+                                      keep_exact_paths)
+                         for group in groups]
+        keepers = [info for infos in keeper_groups
+                   for info in infos]
+        skipped_groups = sum(1 for infos in keeper_groups
+                             if not infos)
+
+        def print_kept_lines() -> None:
+            for infos in keeper_groups:
+                if infos:
+                    for keeper, reason in infos:
+                        print(f"  kept: {keeper} ({reason})")
+                else:
+                    print(f"  kept: none "
+                          f"({EXACT_PATH_SKIP_REASON})")
         if args.dry_run:
             # Preview only: same keepers, sizes and empty-dir math as
             # the real run, but nothing is deleted, trashed, or
             # removed — so a --delete can be eyeballed first.
             extras, freed, trashed = plan_removal(
-                groups, keep, trash=args.trash)
+                groups, keep, trash=args.trash,
+                keep_exact_paths=keep_exact_paths)
             removed_dirs = plan_empty_dirs(args.path, extras) \
                 if args.delete_empty_dirs else []
             if json_output:
@@ -2322,6 +2787,10 @@ def main(argv: list[str] | None = None) -> int:
                     "skipped_outside_time_window":
                         skipped_outside_time_window,
                     "kept_files": [str(k) for k, _ in keepers],
+                    "keep_exact_paths": [str(x) for x in
+                                         _normalized_exact_paths(
+                                             keep_exact_paths)],
+                    "skipped_groups": skipped_groups,
                     "destination": "trash" if args.trash else "permanent",
                     "files": [str(p) for p in extras],
                 }, pretty=args.report_json_pretty))
@@ -2344,8 +2813,7 @@ def main(argv: list[str] | None = None) -> int:
                           + (f" Would remove "
                              f"{len(removed_dirs)} empty directorie(s)."
                              if removed_dirs else ""))
-                for keeper, reason in keepers:
-                    print(f"  kept: {keeper} ({reason})")
+                print_kept_lines()
                 for line in _similar_section_lines(
                         similar_groups, lambda n: f"{n} byte(s)"):
                     print(line)
@@ -2357,6 +2825,8 @@ def main(argv: list[str] | None = None) -> int:
             if csv_pretty_stdout:
                 # After the summary, with would_delete statuses.
                 print_csv_pretty(include_similar=False)
+            elif tsv_stdout:
+                print_tsv(include_similar=False)
             if not write_reports():
                 return 2
             return 0
@@ -2369,7 +2839,8 @@ def main(argv: list[str] | None = None) -> int:
                 if row["status"] == "duplicate":
                     existed_before[row["path"]] = row["path"].exists()
         removed, freed, trashed = remove_extras(
-            groups, keep, trash=args.trash)
+            groups, keep, trash=args.trash,
+            keep_exact_paths=keep_exact_paths)
         if exact_rows is not None:
             for row in exact_rows:
                 if row["status"] != "duplicate":
@@ -2403,6 +2874,10 @@ def main(argv: list[str] | None = None) -> int:
                 "skipped_outside_time_window":
                     skipped_outside_time_window,
                 "kept_files": [str(k) for k, _ in keepers],
+                "keep_exact_paths": [str(x) for x in
+                                     _normalized_exact_paths(
+                                         keep_exact_paths)],
+                "skipped_groups": skipped_groups,
                 "destination": "trash" if args.trash else "permanent",
             }, pretty=args.report_json_pretty))
         elif args.trash:
@@ -2412,15 +2887,13 @@ def main(argv: list[str] | None = None) -> int:
                   f"only when the trash is emptied) (kept: {keep})."
                   + (f" Removed {removed_dirs} empty directorie(s)."
                      if removed_dirs else ""))
-            for keeper, reason in keepers:
-                print(f"  kept: {keeper} ({reason})")
+            print_kept_lines()
         else:
             print(f"Deleted {removed} duplicate file(s), freed {freed} "
                   f"byte(s) (kept: {keep})."
                   + (f" Removed {removed_dirs} empty directorie(s)."
                      if removed_dirs else ""))
-            for keeper, reason in keepers:
-                print(f"  kept: {keeper} ({reason})")
+            print_kept_lines()
         if not json_output:
             for line in _similar_section_lines(
                     similar_groups, lambda n: f"{n} byte(s)"):
@@ -2428,12 +2901,16 @@ def main(argv: list[str] | None = None) -> int:
         if csv_pretty_stdout:
             # After the summary, with deleted/trashed statuses.
             print_csv_pretty(include_similar=False)
+        elif tsv_stdout:
+            print_tsv(include_similar=False)
         if not write_reports():
             return 2
         return 0
 
     if csv_pretty_stdout:
         print_csv_pretty()
+    elif tsv_stdout:
+        print_tsv()
     else:
         print(report(), end="")
     if not write_reports():

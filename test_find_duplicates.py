@@ -42,7 +42,15 @@ lexicographic tie-break) and --report-csv-pretty (v1.16.0:
 aligned table of the --csv rows, to stdout or a FILE), and the
 report-target fix (v1.16.0): a FIFO/device --csv target passed
 preflight, so --delete ran before the report write blocked,
-was discarded, or failed.
+was discarded, or failed,
+--keep-exact-path (v1.17.0: keeper = the exact protected
+path(s), repeatable; groups with no protected copy are
+skipped, never deleted from) and --report-tsv (v1.17.0:
+tab-separated --csv rows to stdout or a FILE, tabs/newlines
+in paths escaped), and the keeper-vanishes fix (v1.17.0):
+a keeper deleted/replaced while an earlier extra was being
+removed used to go unnoticed, so the remaining extras were
+still removed and the group lost every copy.
 
 Run:  python -m unittest test_find_duplicates -v
 All fixtures use files of known sizes so the wasted-bytes arithmetic can
@@ -1515,13 +1523,13 @@ class CsvReportTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 2)
         self.assertIn("cannot be written", proc.stderr)
 
-    def test_version_is_1_16_0(self):
-        self.assertEqual(fd.__version__, "1.16.0")
+    def test_version_is_1_17_0(self):
+        self.assertEqual(fd.__version__, "1.17.0")
         proc = subprocess.run(
             [sys.executable, str(SCRIPT), "--version"],
             capture_output=True, text=True)
         self.assertEqual(proc.returncode, 0)
-        self.assertIn("1.16.0", proc.stdout)
+        self.assertIn("1.17.0", proc.stdout)
 
 
 class DeleteRequiresKeepTests(unittest.TestCase):
@@ -3204,6 +3212,451 @@ class ReportTargetNonRegularTests(unittest.TestCase):
         proc = self.run_cli("--csv", str(ok_link))
         self.assertEqual(proc.returncode, 1)
         self.assertIn("group_id", regular.read_text(encoding="utf-8"))
+
+
+class KeepExactPathTests(unittest.TestCase):
+    """--keep-exact-path (v1.17.0): the named copy is the
+    keeper; repeatable; a group with no protected copy is
+    skipped entirely (nothing deleted from it); conflicts and
+    a missing/non-regular protected path are usage errors."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        for name in ("x1.txt", "x2.txt", "x3.txt"):
+            (self.root / name).write_bytes(b"X" * 100)
+        for name in ("y1.bin", "y2.bin"):
+            (self.root / name).write_bytes(b"Y" * 1000)
+        (self.root / "unique.txt").write_bytes(b"U" * 50)
+        self.out = tempfile.TemporaryDirectory()
+        self.out_root = Path(self.out.name)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+        self.out.cleanup()
+
+    def run_cli(self, *args):
+        return subprocess.run(
+            [sys.executable, str(SCRIPT), str(self.root), *args],
+            capture_output=True, text=True, timeout=30)
+
+    def _group(self, *names):
+        return [self.root / name for name in names]
+
+    def test_choose_keepers_spellings_and_multiple(self):
+        group = self._group("x1.txt", "x2.txt", "x3.txt")
+        x2 = self.root / "x2.txt"
+        # Different spelling of the same file still matches.
+        self.assertEqual(
+            fd.choose_keeper(group, "exact-path",
+                             [str(self.root / "." / "x2.txt")]), x2)
+        # A symlink alias is NOT the exact path: it protects
+        # nothing (and the CLI refuses it outright).
+        link = self.root / "alias.txt"
+        link.symlink_to(x2)
+        self.assertEqual(
+            fd.choose_keepers(group, "exact-path", [link]), [])
+        self.assertIn("symlink",
+                      fd.keep_exact_path_problem(link))
+        # Repeatable: every protected copy in the group is kept.
+        self.assertEqual(
+            fd.choose_keepers(group, "exact-path",
+                              [self.root / "x1.txt",
+                               self.root / "x3.txt",
+                               self.root / "x1.txt"]),
+            [self.root / "x1.txt", self.root / "x3.txt"])
+        # No protected copy in the group: no keeper, skip reason.
+        y_group = self._group("y1.bin", "y2.bin")
+        self.assertEqual(
+            fd.choose_keepers(y_group, "exact-path", [x2]), [])
+        self.assertIsNone(
+            fd.choose_keeper(y_group, "exact-path", [x2]))
+        keeper, reason = fd.keeper_info(y_group, "exact-path", [x2])
+        self.assertIsNone(keeper)
+        self.assertIn("group skipped", reason)
+        keeper, reason = fd.keeper_info(group, "exact-path", [x2])
+        self.assertEqual(keeper, x2)
+        self.assertIn("--keep-exact-path", reason)
+
+    def test_delete_keeps_exact_and_skips_other_group(self):
+        proc = self.run_cli(
+            "--delete", "--keep-exact-path",
+            str(self.root / "x2.txt"))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertTrue((self.root / "x2.txt").exists())
+        self.assertFalse((self.root / "x1.txt").exists())
+        self.assertFalse((self.root / "x3.txt").exists())
+        # Group without the protected path: untouched.
+        self.assertTrue((self.root / "y1.bin").exists())
+        self.assertTrue((self.root / "y2.bin").exists())
+        self.assertIn("kept: none", proc.stdout)
+        self.assertIn("group skipped", proc.stdout)
+
+    def test_repeatable_across_and_within_groups(self):
+        proc = self.run_cli(
+            "--delete",
+            "--keep-exact-path", str(self.root / "x1.txt"),
+            "--keep-exact-path", str(self.root / "x3.txt"),
+            "--keep-exact-path", str(self.root / "y2.bin"))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        for name in ("x1.txt", "x3.txt", "y2.bin"):
+            self.assertTrue((self.root / name).exists(), name)
+        for name in ("x2.txt", "y1.bin"):
+            self.assertFalse((self.root / name).exists(), name)
+
+    def test_dry_run_statuses_and_json(self):
+        tsv = self.out_root / "r.tsv"
+        proc = self.run_cli(
+            "--delete", "--dry-run", "--keep-exact-path",
+            str(self.root / "x2.txt"), "--report-tsv", str(tsv))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertTrue((self.root / "x1.txt").exists())
+        rows = [line.split("\t")
+                for line in tsv.read_text(
+                    encoding="utf-8").splitlines()[1:]]
+        status = {Path(r[1]).name: r[4] for r in rows}
+        self.assertEqual(status["x2.txt"], "kept")
+        self.assertEqual(status["x1.txt"], "would_delete")
+        self.assertEqual(status["y1.bin"], "skipped")
+        self.assertEqual(status["y2.bin"], "skipped")
+        proc = self.run_cli(
+            "--delete", "--dry-run", "--json",
+            "--keep-exact-path", str(self.root / "x2.txt"))
+        payload = json.loads(proc.stdout)
+        self.assertEqual(payload["kept_policy"], "exact-path")
+        self.assertEqual(payload["kept_files"],
+                         [str(self.root / "x2.txt")])
+        self.assertEqual(payload["skipped_groups"], 1)
+        self.assertEqual(
+            payload["keep_exact_paths"],
+            [str((self.root / "x2.txt").resolve())])
+
+    def test_conflicts_and_bad_protected_paths(self):
+        x2 = str(self.root / "x2.txt")
+        bad = [
+            ("--keep-exact-path", x2),  # requires --delete
+            ("--delete", "--keep", "first",
+             "--keep-exact-path", x2),
+            ("--delete", "--keep-oldest",
+             "--keep-exact-path", x2),
+            ("--delete", "--keep-largest",
+             "--keep-exact-path", x2),
+            ("--delete", "--keep-exact-path",
+             str(self.root / "missing.txt")),
+            ("--delete", "--keep-exact-path", str(self.root)),
+            ("--delete", "--keep-exact-path", ""),
+            ("--delete", "--keep-exact-path",
+             str(self.root / "broken-link")),
+        ]
+        (self.root / "broken-link").symlink_to(
+            self.root / "nope.txt")
+        if hasattr(os, "mkfifo"):
+            fifo = self.root / "fifo"
+            os.mkfifo(fifo)
+            bad.append(("--delete", "--keep-exact-path", str(fifo)))
+        for args in bad:
+            with self.subTest(args=args):
+                proc = self.run_cli(*args)
+                self.assertEqual(proc.returncode, 2, proc.stdout)
+                self.assertTrue((self.root / "x1.txt").exists())
+                self.assertTrue((self.root / "y1.bin").exists())
+
+    def test_protected_in_no_group_warns_deletes_nothing(self):
+        proc = self.run_cli(
+            "--delete", "--keep-exact-path",
+            str(self.root / "unique.txt"))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("not in any duplicate group", proc.stderr)
+        for name in ("x1.txt", "x2.txt", "y1.bin", "y2.bin"):
+            self.assertTrue((self.root / name).exists(), name)
+
+    def test_replaced_protected_copy_group_skipped(self):
+        group = self._group("x1.txt", "x2.txt", "x3.txt")
+        x2 = self.root / "x2.txt"
+        x2.unlink()
+        x2.symlink_to(self.root / "x1.txt")  # replaced by symlink
+        self.assertEqual(
+            fd.choose_keepers(group, "exact-path", [x2]), [])
+        removed, freed, _trashed = fd.remove_extras(
+            [group], "exact-path", keep_exact_paths=[x2])
+        self.assertEqual((removed, freed), (0, 0))
+        self.assertTrue((self.root / "x1.txt").exists())
+        self.assertTrue((self.root / "x3.txt").exists())
+        self.assertTrue(x2.is_symlink())  # never removed either
+        # Another surviving protected copy still anchors the group;
+        # the replaced protected path itself is left alone.
+        removed, _freed, _trashed = fd.remove_extras(
+            [group], "exact-path",
+            keep_exact_paths=[x2, self.root / "x3.txt"])
+        self.assertEqual(removed, 1)  # only x1
+        self.assertFalse((self.root / "x1.txt").exists())
+        self.assertTrue((self.root / "x3.txt").exists())
+        self.assertTrue(x2.is_symlink())
+
+    def test_report_cannot_overwrite_protected_file(self):
+        unique = self.root / "unique.txt"
+        for flag in ("--csv", "--report-tsv", "--report-html"):
+            with self.subTest(flag=flag):
+                proc = self.run_cli(
+                    "--delete", "--keep-exact-path",
+                    str(self.root / "x2.txt"),
+                    "--keep-exact-path", str(unique),
+                    flag, str(unique))
+                self.assertEqual(proc.returncode, 2)
+                self.assertIn("protected copy", proc.stderr)
+                self.assertEqual(unique.read_bytes(), b"U" * 50)
+                self.assertTrue((self.root / "x1.txt").exists())
+
+    def test_report_json_exact_path_fields(self):
+        groups, scanned = fd.find_duplicates(self.root)[:2]
+        payload = json.loads(fd.report_json(
+            groups, scanned, self.root, keep="exact-path",
+            keep_exact_paths=[self.root / "x2.txt"]))
+        by_count = {g["count"]: g for g in payload["groups"]}
+        self.assertEqual(by_count[3]["kept"],
+                         str(self.root / "x2.txt"))
+        self.assertEqual(by_count[3]["kept_files"],
+                         [str(self.root / "x2.txt")])
+        self.assertIsNone(by_count[2]["kept"])
+        self.assertEqual(by_count[2]["kept_files"], [])
+        self.assertIn("group skipped", by_count[2]["kept_reason"])
+
+
+class ReportTsvTests(unittest.TestCase):
+    """--report-tsv (v1.17.0): tab-separated --csv rows, to
+    stdout or a FILE with the --csv guards; tabs/newlines in
+    paths escaped so one file stays one five-field row."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        build_fixture(self.root)
+        self.out = tempfile.TemporaryDirectory()
+        self.out_root = Path(self.out.name)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+        self.out.cleanup()
+
+    def run_cli(self, *args):
+        return subprocess.run(
+            [sys.executable, str(SCRIPT), str(self.root), *args],
+            capture_output=True, text=True, timeout=30)
+
+    def test_render_escaped_and_empty(self):
+        rows = [
+            {"group_id": 1, "path": Path("/x/a\tb.txt"),
+             "size_bytes": 100, "hash": "abc", "status": "kept"},
+            {"group_id": 2, "path": Path("/x/c\nd\re\\f.txt"),
+             "size_bytes": 5, "hash": "def",
+             "status": "duplicate"},
+        ]
+        text = fd.render_tsv(rows)
+        lines = text.splitlines()
+        self.assertEqual(len(lines), 3)  # newline escaped
+        self.assertEqual(lines[0],
+                         "group_id\tpath\tsize_bytes\thash\tstatus")
+        for line in lines:
+            self.assertEqual(len(line.split("\t")), 5)
+        self.assertIn(r"/x/a\tb.txt", text)
+        self.assertIn(r"/x/c\nd\re\\f.txt", text)
+        self.assertEqual(fd.render_tsv([]).splitlines(),
+                         [lines[0]])
+
+    def test_stdout_report_mode_matches_csv_rows(self):
+        proc = self.run_cli("--report-tsv")
+        self.assertEqual(proc.returncode, 1)
+        self.assertNotIn("Scanned", proc.stdout)
+        lines = proc.stdout.splitlines()
+        self.assertEqual(len(lines), 8)  # header + 7 fixture files
+        csv_path = self.out_root / "r.csv"
+        self.assertEqual(
+            self.run_cli("--csv", str(csv_path)).returncode, 1)
+        with open(csv_path, newline="", encoding="utf-8") as f:
+            csv_rows = list(csv.DictReader(f))
+        tsv_rows = [line.split("\t") for line in lines[1:]]
+        self.assertEqual(
+            [(r[0], r[1], r[2], r[3], r[4]) for r in tsv_rows],
+            [(r["group_id"], r["path"], r["size_bytes"],
+              r["hash"], r["status"]) for r in csv_rows])
+
+    def test_stdout_conflicts(self):
+        for args in (("--report-tsv", "--json"),
+                     ("--report-tsv", "--report-json-pretty"),
+                     ("--report-tsv", "--report-csv-pretty"),
+                     ("--delete", "--keep", "first",
+                      "--report-tsv", "--json")):
+            with self.subTest(args=args):
+                proc = self.run_cli(*args)
+                self.assertEqual(proc.returncode, 2)
+                self.assertIn("stdout", proc.stderr)
+        self.assertTrue((self.root / "a2.txt").exists())
+        # One stdout report + the other as a FILE composes.
+        pretty = self.out_root / "pretty.txt"
+        proc = self.run_cli("--report-tsv",
+                            "--report-csv-pretty", str(pretty))
+        self.assertEqual(proc.returncode, 1, proc.stderr)
+        self.assertTrue(pretty.exists())
+
+    def test_file_form_composes_and_guards(self):
+        tsv = self.out_root / "r.tsv"
+        csv_path = self.out_root / "r.csv"
+        proc = self.run_cli("--report-tsv", str(tsv),
+                            "--csv", str(csv_path), "--json")
+        self.assertEqual(proc.returncode, 1, proc.stderr)
+        json.loads(proc.stdout)
+        self.assertIn("\tkept", tsv.read_text(encoding="utf-8"))
+        # Same file as another report: refused.
+        target = self.out_root / "same.txt"
+        for args in (("--csv", str(target),
+                      "--report-tsv", str(target)),
+                     ("--report-html", str(target),
+                      "--report-tsv", str(target)),
+                     ("--report-csv-pretty", str(target),
+                      "--report-tsv", str(target))):
+            with self.subTest(args=args):
+                proc = self.run_cli(*args)
+                self.assertEqual(proc.returncode, 2)
+                self.assertIn("must be different files", proc.stderr)
+        # Missing parent / broken symlink: refused before delete.
+        broken = self.out_root / "broken.tsv"
+        broken.symlink_to(self.out_root / "nope" / "r.tsv")
+        for target in (self.out_root / "nope" / "r.tsv", broken):
+            proc = self.run_cli("--delete", "--keep", "first",
+                                "--report-tsv", str(target))
+            self.assertEqual(proc.returncode, 2)
+            self.assertTrue((self.root / "a2.txt").exists())
+        # Pointing at the keeper (also via symlink): refused.
+        keeper = self.root / "a1.txt"
+        link = self.out_root / "link.tsv"
+        link.symlink_to(keeper)
+        for target in (keeper, link):
+            proc = self.run_cli("--delete", "--keep", "first",
+                                "--report-tsv", str(target))
+            self.assertEqual(proc.returncode, 2)
+            self.assertIn("would overwrite it", proc.stderr)
+            self.assertEqual(keeper.read_bytes(), b"A" * 100)
+            self.assertTrue((self.root / "a2.txt").exists())
+        # FIFO target: refused, no hang, nothing deleted.
+        if hasattr(os, "mkfifo"):
+            fifo = self.root / "fifo.tsv"
+            os.mkfifo(fifo)
+            proc = self.run_cli("--delete", "--keep", "first",
+                                "--report-tsv", str(fifo))
+            self.assertEqual(proc.returncode, 2)
+            self.assertIn("not a regular file", proc.stderr)
+            self.assertTrue((self.root / "a2.txt").exists())
+
+    def test_delete_and_dry_run_statuses(self):
+        proc = self.run_cli("--delete", "--keep", "first",
+                            "--dry-run", "--report-tsv")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("DRY RUN", proc.stdout)
+        self.assertIn("\twould_delete", proc.stdout)
+        self.assertTrue((self.root / "a2.txt").exists())
+        tsv = self.out_root / "r.tsv"
+        proc = self.run_cli("--delete", "--keep", "first",
+                            "--report-tsv", str(tsv))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        text = tsv.read_text(encoding="utf-8")
+        self.assertIn("\tdeleted", text)
+        self.assertIn("\tkept", text)
+        self.assertFalse((self.root / "a2.txt").exists())
+
+    def test_no_duplicates_and_similar_section(self):
+        for name in ("a2.txt", "a3.txt", "b2.bin", "e2.txt"):
+            (self.root / name).unlink()
+        proc = self.run_cli("--report-tsv")
+        self.assertEqual(proc.returncode, 0)
+        self.assertEqual(len(proc.stdout.splitlines()), 1)
+        (self.root / "photo.jpg").write_bytes(b"P" * 60)
+        (self.root / "photo (1).jpg").write_bytes(b"Q" * 60)
+        proc = self.run_cli("--similar-name", "--report-tsv")
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("Similar-name groups (report only",
+                      proc.stdout)
+
+    def test_tab_and_newline_filenames_stay_one_row(self):
+        (self.root / "a\tb.txt").write_bytes(b"T" * 77)
+        (self.root / "c\nd.txt").write_bytes(b"T" * 77)
+        proc = self.run_cli("--min-size", "77", "--max-size", "77",
+                            "--report-tsv")
+        self.assertEqual(proc.returncode, 1, proc.stderr)
+        lines = proc.stdout.splitlines()
+        self.assertEqual(len(lines), 3)  # header + 2 files
+        for line in lines:
+            self.assertEqual(len(line.split("\t")), 5)
+        self.assertIn(r"a\tb.txt", proc.stdout)
+        self.assertIn(r"c\nd.txt", proc.stdout)
+
+
+class KeeperVanishesMidDeleteTests(unittest.TestCase):
+    """Regression (v1.17.0 fix): the keeper was chosen once per
+    group and never re-checked, so if it vanished or was
+    replaced while an earlier extra was being removed (another
+    process deleting it concurrently), the remaining extras
+    were still removed and the group lost every copy."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.a, self.b, self.c = (self.root / name for name in
+                                  ("a.txt", "b.txt", "c.txt"))
+        for path in (self.a, self.b, self.c):
+            path.write_bytes(b"X" * 100)
+        self.group = [self.a, self.b, self.c]
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_keeper_deleted_during_trash_stops_removal(self):
+        def fake_trash(path):
+            if self.a.exists():
+                self.a.unlink()  # concurrent deletion of keeper
+            path.rename(self.root / ("trashed-" + path.name))
+            return True
+
+        with mock.patch.object(fd, "move_to_trash", fake_trash):
+            removed, _freed, _trashed = fd.remove_extras(
+                [self.group], "first", trash=True)
+        self.assertEqual(removed, 1)  # only b
+        self.assertFalse(self.a.exists())
+        self.assertTrue(self.c.exists())  # last copy survives
+
+    def test_keeper_replaced_during_trash_stops_removal(self):
+        def fake_trash(path):
+            if self.a.exists() and not self.a.is_symlink():
+                self.a.unlink()
+                self.a.symlink_to(self.c)
+            path.rename(self.root / ("trashed-" + path.name))
+            return True
+
+        with mock.patch.object(fd, "move_to_trash", fake_trash):
+            removed, _freed, _trashed = fd.remove_extras(
+                [self.group], "first", trash=True)
+        self.assertEqual(removed, 1)
+        self.assertTrue(self.c.exists())
+
+    def test_keeper_gone_before_unlink_keeps_extras(self):
+        real_extra_size = fd._extra_size
+
+        def vanishing(path):
+            if self.a.exists():
+                self.a.unlink()
+            return real_extra_size(path)
+
+        with mock.patch.object(fd, "_extra_size", vanishing):
+            removed, freed, _trashed = fd.remove_extras(
+                [self.group], "first")
+        self.assertEqual((removed, freed), (0, 0))
+        self.assertTrue(self.b.exists())
+        self.assertTrue(self.c.exists())
+
+    def test_normal_removal_unaffected(self):
+        removed, freed, _trashed = fd.remove_extras(
+            [self.group], "first")
+        self.assertEqual((removed, freed), (2, 200))
+        self.assertTrue(self.a.exists())
 
 
 if __name__ == "__main__":
